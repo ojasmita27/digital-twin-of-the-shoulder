@@ -8,17 +8,17 @@ from fastapi.responses import Response
 
 from ..dependencies import get_current_user
 from ..services.pdf_service import generate_case_pdf_bytes
-from ..storage import case_store
+from ..storage import get_case_store
 
 router = APIRouter(prefix="/api/research", tags=["research"])
 
 
 def _case_for_user(case_id: str, authorization: Optional[str]):
     user = get_current_user(authorization)
-    case = case_store.get_case(case_id)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Research case '{case_id}' was not found in storage.")
-    if not case_store.user_can_access_case(user, case):
+    if not get_case_store().user_can_access_case(user, case):
         raise HTTPException(status_code=403, detail="Access denied.")
     return user, case
 
@@ -27,7 +27,7 @@ def _case_for_user(case_id: str, authorization: Optional[str]):
 def research_analytics(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
     """Return aggregate research counts from the caller's authorized cases."""
     user = get_current_user(authorization)
-    cases = case_store.list_cases_for_user(user)
+    cases = get_case_store().list_cases_for_user(user)
     imaging_cases = [case for case in cases if case.imaging]
     segmented_cases = [case for case in cases if case.segmentationJob]
     model_count = sum(len([mesh for mesh in case.meshes if not mesh.get("isDemoMesh")]) for case in cases)

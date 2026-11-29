@@ -2,7 +2,7 @@ from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, HTTPException, status, Header, Request, Depends
 from ..models.case import ResearchCase, CaseCreateRequest
 from ..models.user import UserProfile, UserRole
-from ..storage import case_store
+from ..storage import get_case_store
 from ..dependencies import get_current_user, require_role
 
 router = APIRouter(prefix="/api", tags=["cases"])
@@ -17,7 +17,7 @@ def list_cases(authorization: Optional[str] = Header(None)) -> List[ResearchCase
     Administrators see all cases.
     """
     user = get_current_user(authorization)
-    return case_store.list_cases_for_user(user)
+    return get_case_store().list_cases_for_user(user)
 
 
 @router.post("/cases", response_model=ResearchCase, status_code=status.HTTP_201_CREATED)
@@ -27,13 +27,13 @@ def create_case(
     request: Request = None,
 ) -> ResearchCase:
     """
-    Create a new research case. Requires Doctor or Admin privileges.
-    Binds the case to the authenticated physician.
+    Create a new research case. Requires Doctor, Researcher, or Admin privileges.
+    Binds the case to the authenticated user.
     """
-    user = require_role([UserRole.DOCTOR, UserRole.ADMIN])(authorization)
-    created = case_store.create_case(payload, created_by_user_id=user.id)
+    user = require_role([UserRole.DOCTOR, UserRole.RESEARCHER, UserRole.ADMIN])(authorization)
+    created = get_case_store().create_case(payload, created_by_user_id=user.id)
 
-    case_store.log_audit(
+    get_case_store().log_audit(
         action="CASE_CREATED",
         resource_type="case",
         resource_id=created.id,
@@ -55,14 +55,14 @@ def get_case(
     Enforces cross-user isolation: unauthorized doctors receive HTTP 403 Forbidden.
     """
     user = get_current_user(authorization)
-    found = case_store.get_case(case_id)
+    found = get_case_store().get_case(case_id)
     if not found:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Research case '{case_id}' was not found in storage.",
         )
 
-    if not case_store.user_can_access_case(user, found):
+    if not get_case_store().user_can_access_case(user, found):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Access denied. You do not have permission to view research case '{case_id}'.",
@@ -80,30 +80,30 @@ def update_case(
 ) -> ResearchCase:
     """
     Update fields of an existing research case.
-    Requires Doctor or Admin role and case modification permission.
+    Requires Doctor, Researcher, or Admin role and case modification permission.
     """
-    user = require_role([UserRole.DOCTOR, UserRole.ADMIN])(authorization)
-    found = case_store.get_case(case_id)
+    user = require_role([UserRole.DOCTOR, UserRole.RESEARCHER, UserRole.ADMIN])(authorization)
+    found = get_case_store().get_case(case_id)
     if not found:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Research case '{case_id}' was not found in storage.",
         )
 
-    if not case_store.user_can_modify_case(user, found):
+    if not get_case_store().user_can_modify_case(user, found):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Access denied. You do not have permission to modify research case '{case_id}'.",
         )
 
-    updated = case_store.update_case(case_id, updates)
+    updated = get_case_store().update_case(case_id, updates)
     if not updated:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Research case '{case_id}' was not found in storage.",
         )
 
-    case_store.log_audit(
+    get_case_store().log_audit(
         action="CASE_UPDATED",
         resource_type="case",
         resource_id=case_id,
@@ -122,31 +122,31 @@ def delete_case(
     request: Request = None,
 ):
     """
-    Delete a research case from SQLite database.
-    Requires Doctor (owner) or Admin privileges.
+    Delete a research case from database.
+    Requires Doctor, Researcher, or Admin privileges for owned or assigned case.
     """
-    user = require_role([UserRole.DOCTOR, UserRole.ADMIN])(authorization)
-    found = case_store.get_case(case_id)
+    user = require_role([UserRole.DOCTOR, UserRole.RESEARCHER, UserRole.ADMIN])(authorization)
+    found = get_case_store().get_case(case_id)
     if not found:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Research case '{case_id}' was not found in storage.",
         )
 
-    if not case_store.user_can_modify_case(user, found):
+    if not get_case_store().user_can_modify_case(user, found):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Access denied. You do not have permission to delete research case '{case_id}'.",
         )
 
-    success = case_store.delete_case(case_id)
+    success = get_case_store().delete_case(case_id)
     if not success:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Research case '{case_id}' was not found in storage.",
         )
 
-    case_store.log_audit(
+    get_case_store().log_audit(
         action="CASE_DELETED",
         resource_type="case",
         resource_id=case_id,

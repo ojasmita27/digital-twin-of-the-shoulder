@@ -187,6 +187,7 @@ export const ImplantPlanningView: React.FC<ImplantPlanningViewProps> = ({
       implantTransform: {
         translation,
         rotationDeg,
+        eulerOrder: 'XYZ',
         coordinateUnit: patientModel.unit || 'unknown',
         unitVerified: Boolean(patientModel.unitVerified),
       },
@@ -313,20 +314,30 @@ export const ImplantPlanningView: React.FC<ImplantPlanningViewProps> = ({
     setStatus('Unsaved transform changes discarded.');
   };
 
+  const getImplantWorldMatrix = (): THREE.Matrix4 => {
+    const quaternion = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(
+        THREE.MathUtils.degToRad(rotationDeg[0]),
+        THREE.MathUtils.degToRad(rotationDeg[1]),
+        THREE.MathUtils.degToRad(rotationDeg[2]),
+        'XYZ',
+      ),
+    );
+    return new THREE.Matrix4().compose(
+      new THREE.Vector3(...translation),
+      quaternion,
+      new THREE.Vector3(1, 1, 1),
+    );
+  };
+
   const worldToImplantLocal = (point: [number, number, number]): [number, number, number] => {
-    let [x, y, z] = point.map((value, index) => value - translation[index]) as [number, number, number];
-    const [rx, ry, rz] = rotationDeg.map((value) => value * Math.PI / 180);
-    [x, y] = [x * Math.cos(rz) + y * Math.sin(rz), -x * Math.sin(rz) + y * Math.cos(rz)];
-    [x, z] = [x * Math.cos(ry) - z * Math.sin(ry), x * Math.sin(ry) + z * Math.cos(ry)];
-    [y, z] = [y * Math.cos(rx) + z * Math.sin(rx), -y * Math.sin(rx) + z * Math.cos(rx)];
-    return [x, y, z];
+    const inverseMatrix = getImplantWorldMatrix().invert();
+    return new THREE.Vector3(...point).applyMatrix4(inverseMatrix).toArray() as [number, number, number];
   };
 
   const localToWorld = (point: [number, number, number]): [number, number, number] => {
-    const vector = new THREE.Vector3(...point);
-    vector.applyEuler(new THREE.Euler(...rotationDeg.map((value) => value * Math.PI / 180) as [number, number, number]));
-    vector.add(new THREE.Vector3(...translation));
-    return vector.toArray() as [number, number, number];
+    const worldMatrix = getImplantWorldMatrix();
+    return new THREE.Vector3(...point).applyMatrix4(worldMatrix).toArray() as [number, number, number];
   };
 
   const pointOptions = [

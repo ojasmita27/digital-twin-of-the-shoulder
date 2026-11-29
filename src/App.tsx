@@ -24,6 +24,7 @@ import { ImplantPlanningView } from './components/views/ImplantPlanningView';
 import { ReportsView } from './components/views/ReportsView';
 import { ResearchDatasetsView } from './components/views/ResearchDatasetsView';
 import { SettingsView } from './components/views/SettingsView';
+import { AdminView } from './components/views/AdminView';
 
 export default function App() {
   const [currentRoute, setCurrentRoute] = useState<NavRoute>('overview');
@@ -345,6 +346,13 @@ export default function App() {
             <SettingsView
               onResetDemo={handleResetDemo}
               onClearAll={handleClearAll}
+            />
+          )}
+
+          {currentRoute === 'admin' && (
+            <AdminView
+              cases={cases}
+              onRefreshCases={fetchCases}
             />
           )}
         </main>

@@ -14,8 +14,14 @@ from ..config import settings
 from ..dependencies import get_current_user, require_role
 from ..models.case import ResearchCase
 from ..models.user import UserRole
-from ..storage import case_store
+from ..storage import get_case_store
 from ..services.mesh_quality import MeshParseError, analyze_mesh
+from ..services.transforms import (
+    CANONICAL_EULER_ORDER,
+    euler_xyz_to_matrix,
+    transform_local_point_xyz,
+    validate_rotation_matrix,
+)
 
 router = APIRouter(prefix="/api", tags=["models"])
 MAX_MODEL_SIZE_BYTES = 100 * 1024 * 1024
@@ -139,12 +145,28 @@ def _finite_transform(transform: Dict[str, Any]) -> Dict[str, Any]:
         raise HTTPException(status_code=422, detail="Implant translation must contain three finite values.")
     if len(rotation_values) != 3 or not all(math.isfinite(value) for value in rotation_values):
         raise HTTPException(status_code=422, detail="Implant rotation must contain three finite values.")
+    euler_order = transform.get("eulerOrder")
+    if euler_order is not None and euler_order != CANONICAL_EULER_ORDER:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported eulerOrder '{euler_order}'. Only Three.js intrinsic '{CANONICAL_EULER_ORDER}' is supported.",
+        )
+    raw_matrix = transform.get("rotationMatrix")
+    if raw_matrix is not None:
+        try:
+            rotation_matrix = validate_rotation_matrix(raw_matrix)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid rotationMatrix: {exc}") from exc
+    else:
+        rotation_matrix = euler_xyz_to_matrix(rotation_values)
     unit = transform.get("coordinateUnit", "unknown")
     if unit not in {"unknown", "mm", "cm", "in"}:
         raise HTTPException(status_code=422, detail="Implant coordinateUnit is invalid.")
     return {
         "translation": translation_values,
         "rotationDeg": rotation_values,
+        "eulerOrder": CANONICAL_EULER_ORDER,
+        "rotationMatrix": rotation_matrix,
         "coordinateUnit": unit,
         "unitVerified": bool(transform.get("unitVerified", False)),
     }
@@ -255,13 +277,10 @@ def _analysis_from_files(
 
 
 def _transform_local_point(point: List[float], transform: Dict[str, Any]) -> List[float]:
-    x, y, z = point
-    rx, ry, rz = [math.radians(value) for value in transform["rotationDeg"]]
-    y, z = y * math.cos(rx) - z * math.sin(rx), y * math.sin(rx) + z * math.cos(rx)
-    x, z = x * math.cos(ry) + z * math.sin(ry), -x * math.sin(ry) + z * math.cos(ry)
-    x, y = x * math.cos(rz) - y * math.sin(rz), x * math.sin(rz) + y * math.cos(rz)
-    translation = transform["translation"]
-    return [x + translation[0], y + translation[1], z + translation[2]]
+    try:
+        return transform_local_point_xyz(point, transform)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid implant transform: {exc}") from exc
 
 
 def _resolve_measurement_refs(case: ResearchCase, payload: MeasurementPayload, model: Dict[str, Any]) -> List[List[float]]:
@@ -347,11 +366,11 @@ def _recalculate_reference_measurement(
 
 
 def _case_for_user(case_id: str, authorization: Optional[str], modify: bool = False) -> ResearchCase:
-    user = require_role([UserRole.DOCTOR, UserRole.ADMIN])(authorization) if modify else get_current_user(authorization)
-    case = case_store.get_case(case_id)
+    user = require_role([UserRole.DOCTOR, UserRole.RESEARCHER, UserRole.ADMIN])(authorization) if modify else get_current_user(authorization)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Research case '{case_id}' was not found in storage.")
-    allowed = case_store.user_can_modify_case(user, case) if modify else case_store.user_can_access_case(user, case)
+    allowed = get_case_store().user_can_modify_case(user, case) if modify else get_case_store().user_can_access_case(user, case)
     if not allowed:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Access denied for research case '{case_id}'.")
     return case
@@ -378,7 +397,7 @@ async def create_case_landmark(
         "verificationStatus": "unverified",
         "coordinatesMm": _validate_point(payload.coordinatesMm, "coordinatesMm"),
     }
-    updated = case_store.update_case(case_id, {"landmarks": [*case.landmarks, landmark]})
+    updated = get_case_store().update_case(case_id, {"landmarks": [*case.landmarks, landmark]})
     if not updated:
         raise HTTPException(status_code=500, detail="The landmark could not be saved.")
     return landmark
@@ -401,7 +420,7 @@ async def update_case_landmark(
     if int(existing.get("modelVersion", 1)) != int(model.get("version", 1)):
         raise HTTPException(status_code=409, detail="The landmark is associated with an outdated model version.")
     updated_landmark = {**existing, **payload.model_dump(exclude_unset=True), "updatedAt": datetime.now(timezone.utc).isoformat()}
-    updated = case_store.update_case(case_id, {
+    updated = get_case_store().update_case(case_id, {
         "landmarks": [updated_landmark if item.get("id") == landmark_id else item for item in case.landmarks],
     })
     if not updated:
@@ -418,7 +437,7 @@ async def delete_case_landmark(
     case = _case_for_user(case_id, authorization, modify=True)
     if not any(item.get("id") == landmark_id for item in case.landmarks):
         raise HTTPException(status_code=404, detail="The landmark was not found.")
-    if not case_store.update_case(case_id, {"landmarks": [item for item in case.landmarks if item.get("id") != landmark_id]}):
+    if not get_case_store().update_case(case_id, {"landmarks": [item for item in case.landmarks if item.get("id") != landmark_id]}):
         raise HTTPException(status_code=500, detail="The landmark could not be deleted.")
 
 
@@ -520,7 +539,7 @@ async def create_case_measurement(
     }
     if payload.pointRefs is not None:
         updates["planningMeasurements"] = [*case.planningMeasurements, result]
-    updated = case_store.update_case(case_id, updates)
+    updated = get_case_store().update_case(case_id, updates)
     if not updated:
         raise HTTPException(status_code=500, detail="The measurement could not be saved.")
     return result
@@ -594,7 +613,7 @@ async def upload_case_implant(
         "uploadedAt": datetime.now(timezone.utc).isoformat(),
         "isDemoAsset": False,
     }
-    if not case_store.update_case(case_id, {"implantAssets": [*case.implantAssets, implant]}):
+    if not get_case_store().update_case(case_id, {"implantAssets": [*case.implantAssets, implant]}):
         raise HTTPException(status_code=500, detail="The implant asset could not be saved.")
     return ImplantUploadResponse(implant=implant)
 
@@ -684,7 +703,7 @@ async def save_case_implant_planning(
         **(case.measurements or {}),
         "manualMeasurements": manual_measurements,
     }
-    if not case_store.update_case(
+    if not get_case_store().update_case(
         case_id,
         {
             "implantPlan": plan,
@@ -702,7 +721,7 @@ async def save_case_implant_planning(
             "name": payload.planName.strip(),
             "createdAt": plan["updatedAt"],
         }
-        if not case_store.update_case(case_id, {"planningVersions": [*case.planningVersions, version]}):
+        if not get_case_store().update_case(case_id, {"planningVersions": [*case.planningVersions, version]}):
             raise HTTPException(status_code=500, detail="The planning version could not be saved.")
     return plan
 
@@ -721,7 +740,7 @@ async def duplicate_planning_version(case_id: str, version_id: str, authorizatio
         raise HTTPException(status_code=404, detail="The planning version was not found.")
     now = datetime.now(timezone.utc).isoformat()
     duplicate = {**original, "id": str(uuid.uuid4()), "name": f"{original.get('name', 'Plan')} copy", "createdAt": now, "updatedAt": now}
-    if not case_store.update_case(case_id, {"planningVersions": [*case.planningVersions, duplicate]}):
+    if not get_case_store().update_case(case_id, {"planningVersions": [*case.planningVersions, duplicate]}):
         raise HTTPException(status_code=500, detail="The planning version could not be duplicated.")
     return duplicate
 
@@ -731,7 +750,7 @@ async def delete_planning_version(case_id: str, version_id: str, authorization: 
     case = _case_for_user(case_id, authorization, modify=True)
     if not any(item.get("id") == version_id for item in case.planningVersions):
         raise HTTPException(status_code=404, detail="The planning version was not found.")
-    if not case_store.update_case(case_id, {"planningVersions": [item for item in case.planningVersions if item.get("id") != version_id]}):
+    if not get_case_store().update_case(case_id, {"planningVersions": [item for item in case.planningVersions if item.get("id") != version_id]}):
         raise HTTPException(status_code=500, detail="The planning version could not be deleted.")
 
 
@@ -822,7 +841,7 @@ async def create_implant_reference_point(
         "createdAt": now,
         "updatedAt": now,
     }
-    if not case_store.update_case(case_id, {"implantReferencePoints": [*case.implantReferencePoints, point]}):
+    if not get_case_store().update_case(case_id, {"implantReferencePoints": [*case.implantReferencePoints, point]}):
         raise HTTPException(status_code=500, detail="The implant reference point could not be saved.")
     return point
 
@@ -850,7 +869,7 @@ async def update_implant_reference_point(
         updated["coordinatesLocal"] = _validate_point(payload_data["coordinatesLocal"], "coordinatesLocal")
     updated["updatedAt"] = datetime.now(timezone.utc).isoformat()
     points = [updated if item.get("id") == point_id else item for item in case.implantReferencePoints]
-    if not case_store.update_case(case_id, {"implantReferencePoints": points}):
+    if not get_case_store().update_case(case_id, {"implantReferencePoints": points}):
         raise HTTPException(status_code=500, detail="The implant reference point could not be updated.")
     return updated
 
@@ -863,7 +882,7 @@ async def delete_implant_reference_point(
 ):
     case = _case_for_user(case_id, authorization, modify=True)
     _implant_reference_point_for_case(case, point_id)
-    if not case_store.update_case(case_id, {
+    if not get_case_store().update_case(case_id, {
         "implantReferencePoints": [item for item in case.implantReferencePoints if item.get("id") != point_id],
     }):
         raise HTTPException(status_code=500, detail="The implant reference point could not be deleted.")
@@ -942,7 +961,7 @@ async def upload_case_model(
     updates: Dict[str, Any] = {"meshes": meshes}
     if case.implantPlan and case.implantPlan.get("patientModelId") != model_id:
         updates["implantPlan"] = {**case.implantPlan, "planningStatus": "stale"}
-    if not case_store.update_case(case_id, updates):
+    if not get_case_store().update_case(case_id, updates):
         try:
             os.remove(stored_path)
         except OSError:
@@ -1005,7 +1024,7 @@ async def delete_case_model(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="The requested model was not found.")
     storage_name = os.path.basename(str(model.get("storageName", "")))
     path = os.path.join(settings.DATA_DIR, "models", case_id, storage_name)
-    updated = case_store.update_case(case_id, {
+    updated = get_case_store().update_case(case_id, {
         "meshes": [item for item in case.meshes if item.get("id") != model_id],
         "landmarks": [item for item in case.landmarks if item.get("modelId") != model_id],
         "measurements": {

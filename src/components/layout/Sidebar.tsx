@@ -19,6 +19,7 @@ import {
   Settings,
   ChevronDown,
   Layers,
+  ShieldCheck,
 } from 'lucide-react';
 
 export type NavRoute =
@@ -31,7 +32,8 @@ export type NavRoute =
   | 'planning'
   | 'reports'
   | 'research'
-  | 'settings';
+  | 'settings'
+  | 'admin';
 
 interface SidebarProps {
   currentRoute: NavRoute;
@@ -59,6 +61,7 @@ const PRIMARY_NAV_ITEMS: NavItemConfig[] = [
 ];
 
 const ADMIN_NAV_ITEMS: NavItemConfig[] = [
+  { route: 'admin', label: 'User & Access Control', icon: ShieldCheck },
   { route: 'research', label: 'Research Datasets', icon: Database },
   { route: 'settings', label: 'Developer & Admin', icon: Settings },
 ];
@@ -68,7 +71,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onRouteChange,
 }) => {
   const { user } = useAuth();
-  const isAdminActive = currentRoute === 'research' || currentRoute === 'settings';
+  const isAdminActive = currentRoute === 'research' || currentRoute === 'settings' || currentRoute === 'admin';
   const [adminExpanded, setAdminExpanded] = useState(isAdminActive);
   const showAdminSection = user?.role === 'admin';
 

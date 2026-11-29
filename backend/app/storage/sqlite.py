@@ -4,23 +4,58 @@ SQLite-backed Storage Repository for Digital Twin of the Shoulder.
 PERSISTENCE BEHAVIOR:
 - Data persists across server restarts in a local SQLite file (default: data/shoulder_twin.db).
 - User accounts, cryptographically hashed passwords with salt, active sessions, password reset tokens,
-  and comprehensive audit logs are maintained in relational SQLite tables.
+  single-use invitations, and comprehensive audit logs are maintained in relational SQLite tables.
 - All ResearchCase fields (including nested demographics, imaging, segmentation,
-  meshes, landmarks, measurements, implant plan, and clinical reports) are fully serialized and retained.
+  meshes, landmarks, measurements, implant plan, assigned doctors, and clinical reports) are fully serialized and retained.
 - Uses parameterized SQL queries exclusively.
 """
 
-from datetime import datetime, timezone, timedelta
 from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
+import getpass
 import json
+import logging
 import os
+import secrets
 import sqlite3
+import stat
+import subprocess
+import threading
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+try:
+    import fcntl  # type: ignore
+except ImportError:
+    fcntl = None  # type: ignore
+
+try:
+    import msvcrt  # type: ignore
+except ImportError:
+    msvcrt = None  # type: ignore
+
 from ..config import settings
 from ..models.case import ResearchCase, CaseCreateRequest, CaseStatus, PatientDemographics, AnatomicalSide
-from ..models.user import UserProfile, UserRole, AuditLogRecord
+from ..models.user import UserProfile, UserRole, AuditLogRecord, UserCreateRequest
 from ..services.auth_service import hash_password, verify_password, generate_session_token, generate_reset_token, hash_token
+
+logger = logging.getLogger(__name__)
+
+
+LATEST_SQLITE_SCHEMA_VERSION = 4
+
+_DB_LOCKS_GUARD = threading.Lock()
+_DB_THREAD_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _get_thread_lock(db_path: str) -> threading.RLock:
+    key = ":memory:" if db_path == ":memory:" else os.path.abspath(db_path)
+    with _DB_LOCKS_GUARD:
+        lock = _DB_THREAD_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_THREAD_LOCKS[key] = lock
+        return lock
 
 
 def _dump_model(model: Any) -> Dict[str, Any]:
@@ -34,33 +69,343 @@ def _dump_model(model: Any) -> Dict[str, Any]:
     return dict(model)
 
 
+def _dump_json_value(value: Any, default_json: Optional[str]) -> Optional[str]:
+    if value is None:
+        return default_json
+    if isinstance(value, list):
+        serialized = [_dump_model(item) if not isinstance(item, (dict, list, str, int, float, bool)) and item is not None else item for item in value]
+        return json.dumps(serialized)
+    if isinstance(value, dict):
+        return json.dumps(value)
+    return json.dumps(_dump_model(value))
+
+
+def _parse_json_list(raw: Any) -> List[Any]:
+    """Parse JSON list safely, converting NULL, empty strings, and literal JSON 'null' into []."""
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        return raw
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        return []
+    return parsed
+
+
+def _parse_json_optional(raw: Any, default: Any = None) -> Any:
+    """Parse nullable JSON payloads safely."""
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    parsed = json.loads(raw)
+    if parsed is None:
+        return default
+    return parsed
+
+
+def _row_val(row: sqlite3.Row, key: str, default: Any = None) -> Any:
+    return row[key] if key in row.keys() else default
+
+
+def _restrict_backup_permissions(path: str) -> None:
+    """Restrict backup file access to owner-only on POSIX, or narrow ACL on Windows where possible."""
+    if os.name == "posix":
+        os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
+        return
+    if os.name == "nt":
+        # Windows does not enforce POSIX 0o600 via os.chmod; apply a user-only DACL via icacls when available.
+        try:
+            username = (os.environ.get("USERNAME") or getpass.getuser()).strip()
+            domain = os.environ.get("USERDOMAIN", "").strip()
+            principal = f"{domain}\\{username}" if domain and "\\" not in username else username
+            result = subprocess.run(
+                ["icacls", path, "/inheritance:r", "/grant:r", f"{principal}:(R,W,D)"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                logger.warning(
+                    "Windows ACL restriction on backup '%s' exited with code %s.",
+                    path,
+                    result.returncode,
+                )
+        except OSError as exc:
+            logger.warning("Could not restrict Windows ACL on backup '%s': %s", path, exc)
+
+
 class SqliteCaseStore:
     def __init__(self, db_path: Optional[str] = None):
+        """Construct the store configuration without touching disk, running migrations, or seeding users."""
         self.db_path = db_path or settings.DATABASE_PATH
-        self._init_db()
+        self.last_backup_path: Optional[str] = None
+        self._initialized = False
+
+    def close(self) -> None:
+        """No-op connection close for interface parity with PostgresCaseStore."""
+        pass
 
     @contextmanager
     def _get_connection(self):
         # Ensure parent directory exists
-        parent_dir = os.path.dirname(os.path.abspath(self.db_path))
-        if parent_dir and not os.path.exists(parent_dir):
-            os.makedirs(parent_dir, exist_ok=True)
+        if self.db_path != ":memory:":
+            parent_dir = os.path.dirname(os.path.abspath(self.db_path))
+            if parent_dir and not os.path.exists(parent_dir):
+                os.makedirs(parent_dir, exist_ok=True)
 
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         try:
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA busy_timeout = 15000;")
             yield conn
+        except Exception:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
         finally:
             conn.close()
 
-    def _init_db(self) -> None:
-        """Create database tables and indices if they do not exist, and seed baseline accounts."""
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            cursor.execute("PRAGMA foreign_keys = ON;")
-            
-            # 1. Cases table
+    @contextmanager
+    def _migration_lock(self):
+        """Serialize initialization and migrations across threads and worker processes."""
+        thread_lock = _get_thread_lock(self.db_path)
+        with thread_lock:
+            if self.db_path == ":memory:":
+                yield
+                return
 
+            parent_dir = os.path.dirname(os.path.abspath(self.db_path))
+            if parent_dir and not os.path.exists(parent_dir):
+                os.makedirs(parent_dir, exist_ok=True)
+
+            lock_path = f"{self.db_path}.migration.lock"
+            flags = os.O_CREAT | os.O_RDWR
+            if os.name == "posix":
+                fd = os.open(lock_path, flags, 0o600)
+                os.chmod(lock_path, 0o600)
+            else:
+                fd = os.open(lock_path, flags)
+
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                elif msvcrt is not None:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    except OSError:
+                        pass
+                yield
+            finally:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        try:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+                finally:
+                    os.close(fd)
+
+    def _create_pre_migration_backup(self) -> Optional[str]:
+        """Create and integrity-verify an atomic SQLite online backup before mutating the source DB."""
+        if self.db_path == ":memory:" or not os.path.isfile(self.db_path) or os.path.getsize(self.db_path) == 0:
+            return None
+
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        candidate = f"{self.db_path}.pre_migration_{timestamp}.bak"
+        if os.path.exists(candidate):
+            candidate = f"{self.db_path}.pre_migration_{timestamp}_{uuid.uuid4().hex[:6]}.bak"
+
+        if os.name == "posix":
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            os.close(fd)
+
+        src_conn = sqlite3.connect(self.db_path, timeout=30.0)
+        dst_conn = sqlite3.connect(candidate, timeout=30.0)
+        try:
+            src_conn.backup(dst_conn)
+            integrity_row = dst_conn.execute("PRAGMA integrity_check").fetchone()
+            if not integrity_row or integrity_row[0] != "ok":
+                raise RuntimeError(
+                    f"Pre-migration SQLite backup integrity check failed: {integrity_row[0] if integrity_row else 'empty'}"
+                )
+        except Exception:
+            dst_conn.close()
+            src_conn.close()
+            if os.path.exists(candidate):
+                try:
+                    os.remove(candidate)
+                except OSError:
+                    pass
+            raise
+        finally:
+            try:
+                dst_conn.close()
+            except sqlite3.Error:
+                pass
+            try:
+                src_conn.close()
+            except sqlite3.Error:
+                pass
+
+        _restrict_backup_permissions(candidate)
+        self.last_backup_path = candidate
+        logger.info("Created and verified pre-migration SQLite backup at '%s'", candidate)
+        return candidate
+
+    @staticmethod
+    def _expected_schema_spec() -> Tuple[Set[str], List[Tuple[str, str]], List[Tuple[str, str]], List[Tuple[str, str]]]:
+        expected_tables = {
+            "schema_migrations",
+            "cases",
+            "users",
+            "sessions",
+            "password_resets",
+            "invitations",
+            "audit_logs",
+            "digital_twin_versions",
+        }
+        expected_cases_columns: List[Tuple[str, str]] = [
+            ("is_demo", "INTEGER NOT NULL DEFAULT 0"),
+            ("status", "TEXT NOT NULL DEFAULT 'created'"),
+            ("subject_id", "TEXT"),
+            ("affected_side", "TEXT"),
+            ("imaging_json", "TEXT"),
+            ("segmentation_job_json", "TEXT"),
+            ("meshes_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("landmarks_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("measurements_json", "TEXT"),
+            ("planning_measurements_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("implant_plan_json", "TEXT"),
+            ("planning_versions_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("implant_assets_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("implant_reference_points_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("registration_json", "TEXT"),
+            ("bone_quality_metrics_json", "TEXT"),
+            ("reports_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("viewer_preferences_json", "TEXT"),
+            ("created_by_user_id", "TEXT"),
+            ("assigned_doctor_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("is_archived", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        expected_user_columns: List[Tuple[str, str]] = [
+            ("updated_at", "TEXT"),
+            ("last_login_at", "TEXT"),
+        ]
+        expected_reset_columns: List[Tuple[str, str]] = [
+            ("is_used", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        return expected_tables, expected_cases_columns, expected_user_columns, expected_reset_columns
+
+    def _inspect_migration_need(self) -> Tuple[int, bool, bool]:
+        """Inspect current schema version and missing tables/columns without mutating existing DB files."""
+        if self.db_path == ":memory:" or not os.path.isfile(self.db_path) or os.path.getsize(self.db_path) == 0:
+            return 0, True, False
+
+        expected_tables, expected_cases_cols, expected_user_cols, expected_reset_cols = self._expected_schema_spec()
+        abs_path = os.path.abspath(self.db_path)
+        conn = sqlite3.connect(f"file:{abs_path}?mode=ro", uri=True, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            cur = conn.cursor()
+            existing_tables = {
+                row["name"]
+                for row in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            }
+            if not existing_tables:
+                return 0, True, False
+
+            current_version = 0
+            if "schema_migrations" in existing_tables:
+                version_row = cur.execute(
+                    "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
+                ).fetchone()
+                current_version = int(version_row["v"])
+
+            missing_schema = not expected_tables.issubset(existing_tables)
+            if not missing_schema:
+                cols = {row["name"] for row in cur.execute("PRAGMA table_info(cases)").fetchall()}
+                if any(col_name not in cols for col_name, _ in expected_cases_cols):
+                    missing_schema = True
+            if not missing_schema:
+                cols = {row["name"] for row in cur.execute("PRAGMA table_info(users)").fetchall()}
+                if any(col_name not in cols for col_name, _ in expected_user_cols):
+                    missing_schema = True
+            if not missing_schema:
+                cols = {row["name"] for row in cur.execute("PRAGMA table_info(password_resets)").fetchall()}
+                if any(col_name not in cols for col_name, _ in expected_reset_cols):
+                    missing_schema = True
+
+            needs_migration = (current_version < LATEST_SQLITE_SCHEMA_VERSION) or missing_schema
+            needs_backup = needs_migration
+            return current_version, needs_migration, needs_backup
+        finally:
+            conn.close()
+
+    def _ensure_missing_columns(
+        self,
+        cursor: sqlite3.Cursor,
+        table_name: str,
+        columns: List[Tuple[str, str]],
+    ) -> None:
+        existing_columns = {row["name"] for row in cursor.execute(f"PRAGMA table_info({table_name})").fetchall()}
+        for col_name, col_def in columns:
+            if col_name not in existing_columns:
+                cursor.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}")
+
+    def _apply_migrations(self, conn: sqlite3.Connection, current_version: int) -> None:
+        """Apply incremental, version-gated SQLite schema migrations inside an active BEGIN IMMEDIATE transaction."""
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                description TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        ver_row = cursor.execute("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations").fetchone()
+        effective_version = max(current_version, int(ver_row["v"]))
+
+        v1_cases_columns: List[Tuple[str, str]] = [
+            ("is_demo", "INTEGER NOT NULL DEFAULT 0"),
+            ("status", "TEXT NOT NULL DEFAULT 'created'"),
+            ("subject_id", "TEXT"),
+            ("affected_side", "TEXT"),
+            ("imaging_json", "TEXT"),
+            ("segmentation_job_json", "TEXT"),
+            ("meshes_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("landmarks_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("measurements_json", "TEXT"),
+            ("planning_measurements_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("implant_plan_json", "TEXT"),
+            ("implant_assets_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("implant_reference_points_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("reports_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ]
+        v2_cases_columns: List[Tuple[str, str]] = [
+            ("planning_versions_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("viewer_preferences_json", "TEXT"),
+        ]
+        v3_cases_columns: List[Tuple[str, str]] = [
+            ("created_by_user_id", "TEXT"),
+            ("assigned_doctor_ids_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("is_archived", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        v4_cases_columns: List[Tuple[str, str]] = [
+            ("registration_json", "TEXT"),
+            ("bone_quality_metrics_json", "TEXT"),
+        ]
+
+        if effective_version < 1:
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS cases (
@@ -70,8 +415,8 @@ class SqliteCaseStore:
                     updated_at TEXT NOT NULL,
                     is_demo INTEGER NOT NULL DEFAULT 0,
                     status TEXT NOT NULL DEFAULT 'created',
-                    subject_id TEXT NOT NULL,
-                    affected_side TEXT NOT NULL,
+                    subject_id TEXT NOT NULL DEFAULT '',
+                    affected_side TEXT NOT NULL DEFAULT 'right',
                     demographics_json TEXT NOT NULL,
                     imaging_json TEXT,
                     segmentation_job_json TEXT,
@@ -80,38 +425,16 @@ class SqliteCaseStore:
                     measurements_json TEXT,
                     planning_measurements_json TEXT NOT NULL DEFAULT '[]',
                     implant_plan_json TEXT,
-                    planning_versions_json TEXT NOT NULL DEFAULT '[]',
-                    registration_json TEXT,
                     implant_assets_json TEXT NOT NULL DEFAULT '[]',
                     implant_reference_points_json TEXT NOT NULL DEFAULT '[]',
-                    reports_json TEXT NOT NULL DEFAULT '[]',
-                    viewer_preferences_json TEXT,
-                    created_by_user_id TEXT,
-                    is_archived INTEGER NOT NULL DEFAULT 0
+                    reports_json TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
-            existing_columns = {row["name"] for row in cursor.execute("PRAGMA table_info(cases)").fetchall()}
-            if "implant_assets_json" not in existing_columns:
-                cursor.execute("ALTER TABLE cases ADD COLUMN implant_assets_json TEXT NOT NULL DEFAULT '[]'")
-            if "implant_reference_points_json" not in existing_columns:
-                cursor.execute("ALTER TABLE cases ADD COLUMN implant_reference_points_json TEXT NOT NULL DEFAULT '[]'")
-            if "planning_measurements_json" not in existing_columns:
-                cursor.execute("ALTER TABLE cases ADD COLUMN planning_measurements_json TEXT NOT NULL DEFAULT '[]'")
-            if "viewer_preferences_json" not in existing_columns:
-                cursor.execute("ALTER TABLE cases ADD COLUMN viewer_preferences_json TEXT")
-            if "planning_versions_json" not in existing_columns:
-                cursor.execute("ALTER TABLE cases ADD COLUMN planning_versions_json TEXT NOT NULL DEFAULT '[]'")
-            if "registration_json" not in existing_columns:
-                cursor.execute("ALTER TABLE cases ADD COLUMN registration_json TEXT")
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_cases_created_at ON cases(created_at DESC)"
-            )
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_cases_subject_id ON cases(subject_id)"
-            )
+            self._ensure_missing_columns(cursor, "cases", v1_cases_columns)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_cases_created_at ON cases(created_at DESC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_cases_subject_id ON cases(subject_id)")
 
-            # 2. Users table with salt and hashed passwords (never plaintext)
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -125,15 +448,12 @@ class SqliteCaseStore:
                     specialty TEXT,
                     organization TEXT,
                     is_active INTEGER NOT NULL DEFAULT 1,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    last_login_at TEXT
+                    created_at TEXT NOT NULL
                 )
                 """
             )
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_email ON users(email)")
 
-            # 3. Active Sessions table
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
@@ -149,7 +469,6 @@ class SqliteCaseStore:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)")
 
-            # 4. Password Resets table
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS password_resets (
@@ -157,13 +476,11 @@ class SqliteCaseStore:
                     user_id TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
-                    is_used INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
                 )
                 """
             )
 
-            # 5. Audit Logs table
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS audit_logs (
@@ -203,36 +520,178 @@ class SqliteCaseStore:
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_dt_versions_case ON digital_twin_versions(case_id, version_number DESC)"
             )
+            cursor.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (1, "Initial ShoulderTwin SQLite schema", datetime.now(timezone.utc).isoformat()),
+            )
 
-            conn.commit()
+        if effective_version < 2:
+            self._ensure_missing_columns(cursor, "cases", v2_cases_columns)
+            self._ensure_missing_columns(
+                cursor,
+                "users",
+                [("updated_at", "TEXT"), ("last_login_at", "TEXT")],
+            )
+            cursor.execute("UPDATE users SET updated_at = created_at WHERE updated_at IS NULL")
+            self._ensure_missing_columns(
+                cursor,
+                "password_resets",
+                [("is_used", "INTEGER NOT NULL DEFAULT 0")],
+            )
+            cursor.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (
+                    2,
+                    "Add planning, implant assets, user timestamps, and reset flags",
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
 
-        # Seed initial default users if none exist (development only)
-        self._seed_default_users()
-        # Bootstrap first production admin if users table is empty and env vars are provided
-        self._bootstrap_initial_admin()
+        if effective_version < 3:
+            self._ensure_missing_columns(cursor, "cases", v3_cases_columns)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_cases_is_archived ON cases(is_archived)")
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS invitations (
+                    id TEXT PRIMARY KEY,
+                    token TEXT UNIQUE NOT NULL,
+                    email TEXT NOT NULL,
+                    full_name TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    title TEXT,
+                    specialty TEXT,
+                    organization TEXT,
+                    assigned_case_ids_json TEXT NOT NULL DEFAULT '[]',
+                    created_by_user_id TEXT,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    is_used INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_invitations_token ON invitations(token)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_invitations_email ON invitations(email)")
+            cursor.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (
+                    3,
+                    "Add invitations, case ownership, archive flag, and doctor assignments",
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+        if effective_version < 4:
+            self._ensure_missing_columns(cursor, "cases", v4_cases_columns)
+            cursor.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (
+                    4,
+                    "Add registration_json, bone_quality_metrics_json, and missing legacy columns",
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+        # Defensive column verification in case a pre-existing v4 DB lacks newly audited columns
+        _, expected_cases_cols, expected_user_cols, expected_reset_cols = self._expected_schema_spec()
+        self._ensure_missing_columns(cursor, "cases", expected_cases_cols)
+        self._ensure_missing_columns(cursor, "users", expected_user_cols)
+        self._ensure_missing_columns(cursor, "password_resets", expected_reset_cols)
+
+    def initialize(self) -> None:
+        """Initialize schema, run verified atomic migrations, and bootstrap initial users."""
+        self.last_backup_path = None
+        with self._migration_lock():
+            current_version, needs_migration, needs_backup = self._inspect_migration_need()
+
+            if needs_backup:
+                self._create_pre_migration_backup()
+
+            if needs_migration or self.db_path == ":memory:":
+                if self.db_path != ":memory:":
+                    parent_dir = os.path.dirname(os.path.abspath(self.db_path))
+                    if parent_dir and not os.path.exists(parent_dir):
+                        os.makedirs(parent_dir, exist_ok=True)
+
+                mig_conn = sqlite3.connect(self.db_path, timeout=30.0, isolation_level=None)
+                mig_conn.row_factory = sqlite3.Row
+                try:
+                    mig_conn.execute("PRAGMA foreign_keys = ON;")
+                    mig_conn.execute("PRAGMA busy_timeout = 15000;")
+                    mig_conn.execute("BEGIN IMMEDIATE;")
+                    self._apply_migrations(mig_conn, current_version)
+                    mig_conn.execute("COMMIT;")
+                except Exception:
+                    if mig_conn.in_transaction:
+                        try:
+                            mig_conn.execute("ROLLBACK;")
+                        except sqlite3.Error:
+                            pass
+                    raise
+                finally:
+                    mig_conn.close()
+
+            # Seed initial default users if none exist (development only)
+            self._seed_default_users()
+            # Bootstrap first production admin if users table contains no admin and env vars are provided
+            self._bootstrap_initial_admin()
+            self._initialized = True
+
+    def _init_db(self) -> None:
+        """Backward-compatible alias delegating to explicit initialize()."""
+        self.initialize()
 
     def _bootstrap_initial_admin(self) -> None:
-        """Create the first admin account if the users table is empty and INITIAL_ADMIN_EMAIL/PASSWORD are set."""
+        """
+        Create the first admin account idempotently if no admin exists in users table and credentials are set.
+        SECURITY POLICY:
+        - If ANY admin account exists, do nothing (preserve existing admin users and credentials).
+        - If an account with INITIAL_ADMIN_EMAIL already exists as a non-admin, NEVER silently elevate or overwrite it
+          (avoids privilege escalation and preserves existing users and passwords).
+        - Only create the Admin account if no admin exists AND no user conflict exists for INITIAL_ADMIN_EMAIL.
+        """
         admin_email = os.getenv("INITIAL_ADMIN_EMAIL", "").strip().lower()
         admin_password = os.getenv("INITIAL_ADMIN_PASSWORD", "")
-        if not admin_email or not admin_password:
-            return
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT COUNT(*) FROM users")
-            if int(cursor.fetchone()[0]) > 0:
+            cursor.execute("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
+            if cursor.fetchone():
+                return  # Admin already exists; never overwrite existing admin
+
+            if not admin_email or not admin_password:
+                logger.warning(
+                    "Admin bootstrap skipped: No admin account exists in SQLite database and INITIAL_ADMIN_EMAIL / INITIAL_ADMIN_PASSWORD are not configured."
+                )
                 return
-            hashed, salt = hash_password(admin_password)
+
+            if len(admin_password) < 8:
+                logger.warning(
+                    "Admin bootstrap skipped: INITIAL_ADMIN_PASSWORD must be at least 8 characters."
+                )
+                return
+
+            cursor.execute("SELECT id, role, email FROM users WHERE LOWER(email) = LOWER(?)", (admin_email,))
+            existing_user = cursor.fetchone()
+            if existing_user:
+                # Security safeguard: Refuse silent privilege elevation of existing non-admin
+                logger.warning(
+                    "Admin bootstrap skipped: User '%s' already exists with role '%s'. Refusing silent elevation to Admin.",
+                    admin_email,
+                    existing_user["role"],
+                )
+                return
+
             now_iso = datetime.now(timezone.utc).isoformat()
+            user_id = f"usr-{uuid.uuid4().hex[:8]}"
+            hashed, salt = hash_password(admin_password)
             cursor.execute(
                 """
                 INSERT INTO users (
                     id, email, hashed_password, salt, full_name, role,
-                    title, specialty, organization, is_active, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    title, specialty, organization, is_active, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
-                    str(uuid.uuid4()),
+                    user_id,
                     admin_email,
                     hashed,
                     salt,
@@ -240,19 +699,28 @@ class SqliteCaseStore:
                     UserRole.ADMIN.value,
                     "Lead Administrator",
                     "Medical Imaging Infrastructure",
-                    "ShoulderTwin",
+                    "ShoulderTwin Core Operations",
+                    now_iso,
                     now_iso,
                 ),
+            )
+
+            cursor.execute(
+                """
+                INSERT INTO audit_logs (
+                    id, user_id, user_email, action, resource_type, resource_id, details_json, created_at
+                ) VALUES (?, ?, ?, 'INITIAL_ADMIN_BOOTSTRAPPED', 'user', ?, '{}', ?)
+                """,
+                (f"aud-{uuid.uuid4().hex[:10]}", user_id, admin_email, user_id, now_iso),
             )
             conn.commit()
 
     def _seed_default_users(self) -> None:
-        """Seed initial real accounts for Doctor, Researcher, and Administrator in development mode."""
+        """Seed initial real accounts for Doctor, Researcher, and Administrator in development mode only."""
         if not settings.ALLOW_DEV_SEEDING or settings.ENVIRONMENT == "production":
             return
 
         default_accounts = [
-
             {
                 "email": "doctor@shouldertwin.org",
                 "password": "DoctorPass123!",
@@ -286,7 +754,7 @@ class SqliteCaseStore:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             for acc in default_accounts:
-                cursor.execute("SELECT id FROM users WHERE email = ?", (acc["email"],))
+                cursor.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(?)", (acc["email"],))
                 if not cursor.fetchone():
                     user_id = f"usr-{uuid.uuid4().hex[:8]}"
                     hashed_pw, salt = hash_password(acc["password"])
@@ -299,7 +767,7 @@ class SqliteCaseStore:
                         """,
                         (
                             user_id,
-                            acc["email"],
+                            acc["email"].lower(),
                             hashed_pw,
                             salt,
                             acc["fullName"],
@@ -362,10 +830,6 @@ class SqliteCaseStore:
                 )
                 for row in rows
             ]
-
-    def close(self) -> None:
-        """No-op connection close for interface parity with PostgresCaseStore."""
-        pass
 
     def create_user(
         self,
@@ -478,9 +942,15 @@ class SqliteCaseStore:
                 """,
                 (new_name, new_title, new_spec, new_org, new_role, new_active, now_iso, user_id),
             )
+            if is_active is False:
+                # Immediate session revocation when user is deactivated
+                cursor.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             conn.commit()
 
         return self.get_user_by_id(user_id)
+
+    def update_user_status(self, user_id: str, is_active: bool) -> Optional[UserProfile]:
+        return self.update_user_profile(user_id=user_id, is_active=is_active)
 
     def create_session(self, user_id: str, ip_address: Optional[str] = None, hours_valid: int = 24) -> Tuple[str, str]:
         token = generate_session_token()
@@ -569,6 +1039,214 @@ class SqliteCaseStore:
             conn.commit()
             return user_id
 
+    # ================= Doctor Invitation Management =================
+
+    def create_invitation(
+        self,
+        email: str,
+        full_name: str,
+        role: UserRole = UserRole.DOCTOR,
+        title: Optional[str] = None,
+        specialty: Optional[str] = None,
+        organization: Optional[str] = None,
+        assigned_case_ids: Optional[List[str]] = None,
+        created_by_user_id: Optional[str] = None,
+        expires_in_hours: int = 48,
+    ) -> Dict[str, Any]:
+        token = secrets.token_urlsafe(32)
+        invitation_id = f"inv-{uuid.uuid4().hex[:10]}"
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(hours=expires_in_hours)
+        cases_json = json.dumps(assigned_case_ids or [])
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO invitations (
+                    id, token, email, full_name, role, title, specialty,
+                    organization, assigned_case_ids_json, created_by_user_id,
+                    created_at, expires_at, is_used
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                """,
+                (
+                    invitation_id,
+                    token,
+                    email.strip().lower(),
+                    full_name.strip(),
+                    role.value if hasattr(role, "value") else str(role),
+                    title,
+                    specialty,
+                    organization,
+                    cases_json,
+                    created_by_user_id,
+                    now.isoformat(),
+                    expires.isoformat(),
+                ),
+            )
+            conn.commit()
+
+        return {
+            "id": invitation_id,
+            "token": token,
+            "email": email.strip().lower(),
+            "fullName": full_name.strip(),
+            "role": role,
+            "title": title,
+            "specialty": specialty,
+            "organization": organization,
+            "assignedCaseIds": assigned_case_ids or [],
+            "createdAt": now.isoformat(),
+            "expiresAt": expires.isoformat(),
+            "isUsed": False,
+            "isExpired": False,
+        }
+
+    def get_invitation_by_token(self, token: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM invitations WHERE token = ?", (token,))
+            row = cursor.fetchone()
+            if not row:
+                return None
+            expires_at = datetime.fromisoformat(row["expires_at"])
+            is_expired = datetime.now(timezone.utc) > expires_at
+            return {
+                "id": row["id"],
+                "token": row["token"],
+                "email": row["email"],
+                "fullName": row["full_name"],
+                "role": UserRole(row["role"]),
+                "title": row["title"],
+                "specialty": row["specialty"],
+                "organization": row["organization"],
+                "assignedCaseIds": _parse_json_list(row["assigned_case_ids_json"]),
+                "createdAt": row["created_at"],
+                "expiresAt": row["expires_at"],
+                "isUsed": bool(row["is_used"]),
+                "isExpired": is_expired,
+            }
+
+    def list_invitations(self) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM invitations ORDER BY created_at DESC")
+            rows = cursor.fetchall()
+            now = datetime.now(timezone.utc)
+            results = []
+            for r in rows:
+                expires_at = datetime.fromisoformat(r["expires_at"])
+                results.append({
+                    "id": r["id"],
+                    "token": r["token"],
+                    "email": r["email"],
+                    "fullName": r["full_name"],
+                    "role": UserRole(r["role"]),
+                    "title": r["title"],
+                    "specialty": r["specialty"],
+                    "organization": r["organization"],
+                    "assignedCaseIds": _parse_json_list(r["assigned_case_ids_json"]),
+                    "createdAt": r["created_at"],
+                    "expiresAt": r["expires_at"],
+                    "isUsed": bool(r["is_used"]),
+                    "isExpired": now > expires_at,
+                })
+            return results
+
+    def revoke_invitation(self, token: str) -> bool:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM invitations WHERE token = ?", (token,))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def accept_invitation(self, token: str, password: str) -> Tuple[UserProfile, str, str]:
+        """
+        Accept single-use invitation, create user account, assign cases,
+        and issue initial active session.
+        """
+        invitation = self.get_invitation_by_token(token)
+        if not invitation:
+            raise ValueError("Invitation token not found.")
+        if invitation["isUsed"]:
+            raise ValueError("This invitation has already been accepted and cannot be reused.")
+        if invitation["isExpired"]:
+            raise ValueError("This invitation has expired. Please contact an administrator for a new invite.")
+
+        # Check if user already exists
+        existing = self.get_user_by_email(invitation["email"])
+        if existing:
+            raise ValueError(f"An account for '{invitation['email']}' already exists.")
+
+        user = self.create_user(
+            email=invitation["email"],
+            password=password,
+            full_name=invitation["fullName"],
+            role=invitation["role"],
+            title=invitation.get("title"),
+            specialty=invitation.get("specialty"),
+            organization=invitation.get("organization"),
+        )
+
+        # Mark invitation used
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE invitations SET is_used = 1 WHERE token = ?", (token,))
+            conn.commit()
+
+        # Assign cases if any were designated
+        assigned_case_ids = invitation.get("assignedCaseIds", [])
+        if assigned_case_ids:
+            self.assign_cases_to_doctor(user.id, assigned_case_ids)
+
+        # Create session
+        session_token, expires_at = self.create_session(user.id)
+        return user, session_token, expires_at
+
+    # ================= Case Assignments =================
+
+    def assign_cases_to_doctor(self, doctor_id: str, case_ids: List[str]) -> bool:
+        doctor = self.get_user_by_id(doctor_id)
+        if not doctor:
+            return False
+
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            for cid in case_ids:
+                cursor.execute("SELECT assigned_doctor_ids_json FROM cases WHERE id = ?", (cid,))
+                row = cursor.fetchone()
+                if row:
+                    current_ids = _parse_json_list(row["assigned_doctor_ids_json"])
+                    if doctor_id not in current_ids:
+                        current_ids.append(doctor_id)
+                        cursor.execute(
+                            "UPDATE cases SET assigned_doctor_ids_json = ? WHERE id = ?",
+                            (json.dumps(current_ids), cid),
+                        )
+            conn.commit()
+            return True
+
+    def unassign_case_from_doctor(self, doctor_id: str, case_id: str) -> bool:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT assigned_doctor_ids_json FROM cases WHERE id = ?", (case_id,))
+            row = cursor.fetchone()
+            if not row:
+                return False
+            current_ids = _parse_json_list(row["assigned_doctor_ids_json"])
+            if doctor_id in current_ids:
+                current_ids.remove(doctor_id)
+                cursor.execute(
+                    "UPDATE cases SET assigned_doctor_ids_json = ? WHERE id = ?",
+                    (json.dumps(current_ids), case_id),
+                )
+                conn.commit()
+                return True
+            return False
+
+    def get_assigned_cases_for_doctor(self, doctor_id: str) -> List[ResearchCase]:
+        all_cases = self.list_cases(include_archived=True)
+        return [c for c in all_cases if doctor_id in (c.assignedDoctorIds or [])]
 
     # ================= Audit Logging =================
 
@@ -624,7 +1302,7 @@ class SqliteCaseStore:
                     action=row["action"],
                     resourceType=row["resource_type"],
                     resourceId=row["resource_id"],
-                    details=json.loads(row["details_json"]) if row["details_json"] else {},
+                    details=_parse_json_optional(row["details_json"], {}),
                     ipAddress=row["ip_address"],
                     createdAt=row["created_at"],
                 )
@@ -636,65 +1314,46 @@ class SqliteCaseStore:
     def _row_to_case(self, row: sqlite3.Row) -> ResearchCase:
         """Safely deserialize SQLite row into typed ResearchCase model."""
         demographics_data = json.loads(row["demographics_json"])
+        subject_fallback = _row_val(row, "subject_id") or ""
+        side_fallback = _row_val(row, "affected_side") or "right"
         demographics = PatientDemographics(
-            researchSubjectId=demographics_data.get("researchSubjectId", row["subject_id"]),
+            researchSubjectId=demographics_data.get("researchSubjectId", subject_fallback),
             ageBand=demographics_data.get("ageBand", "61-75"),
             biologicalSex=demographics_data.get("biologicalSex", "undisclosed"),
             indication=demographics_data.get("indication", "Primary Osteoarthritis"),
-            affectedSide=AnatomicalSide(demographics_data.get("affectedSide", row["affected_side"])),
+            affectedSide=AnatomicalSide(demographics_data.get("affectedSide", side_fallback)),
         )
 
-        imaging = json.loads(row["imaging_json"]) if row["imaging_json"] else None
-        segmentation_job = (
-            json.loads(row["segmentation_job_json"]) if row["segmentation_job_json"] else None
-        )
-        meshes = json.loads(row["meshes_json"]) if row["meshes_json"] else []
-        landmarks = json.loads(row["landmarks_json"]) if row["landmarks_json"] else []
-        measurements = (
-            json.loads(row["measurements_json"]) if row["measurements_json"] else None
-        )
-        implant_plan = (
-            json.loads(row["implant_plan_json"]) if row["implant_plan_json"] else None
-        )
-        planning_versions = (
-            json.loads(row["planning_versions_json"])
-            if "planning_versions_json" in row.keys() and row["planning_versions_json"]
-            else []
-        )
-        implant_assets = (
-            json.loads(row["implant_assets_json"]) if "implant_assets_json" in row.keys() and row["implant_assets_json"] else []
-        )
-        implant_reference_points = (
-            json.loads(row["implant_reference_points_json"])
-            if "implant_reference_points_json" in row.keys() and row["implant_reference_points_json"]
-            else []
-        )
-        planning_measurements = (
-            json.loads(row["planning_measurements_json"])
-            if "planning_measurements_json" in row.keys() and row["planning_measurements_json"]
-            else []
-        )
-        registration = (
-            json.loads(row["registration_json"])
-            if "registration_json" in row.keys() and row["registration_json"]
-            else None
-        )
-        reports = json.loads(row["reports_json"]) if row["reports_json"] else []
-        viewer_preferences = (
-            json.loads(row["viewer_preferences_json"])
-            if "viewer_preferences_json" in row.keys() and row["viewer_preferences_json"]
-            else None
-        )
+        imaging_raw = _row_val(row, "imaging_json")
+        imaging = _parse_json_optional(imaging_raw, None)
+        seg_raw = _row_val(row, "segmentation_job_json") or _row_val(row, "segmentation_json")
+        segmentation_job = _parse_json_optional(seg_raw, None)
+        meshes = _parse_json_list(_row_val(row, "meshes_json"))
+        landmarks = _parse_json_list(_row_val(row, "landmarks_json"))
+        measurements = _parse_json_optional(_row_val(row, "measurements_json"), None)
+        implant_plan = _parse_json_optional(_row_val(row, "implant_plan_json"), None)
+        planning_versions = _parse_json_list(_row_val(row, "planning_versions_json"))
+        implant_assets = _parse_json_list(_row_val(row, "implant_assets_json"))
+        implant_reference_points = _parse_json_list(_row_val(row, "implant_reference_points_json"))
+        planning_measurements = _parse_json_list(_row_val(row, "planning_measurements_json"))
+        registration = _parse_json_optional(_row_val(row, "registration_json"), None)
+        bone_quality_metrics = _parse_json_optional(_row_val(row, "bone_quality_metrics_json"), None)
+        reports = _parse_json_list(_row_val(row, "reports_json"))
+        viewer_preferences = _parse_json_optional(_row_val(row, "viewer_preferences_json"), None)
 
-        created_by_user_id = row["created_by_user_id"] if "created_by_user_id" in row.keys() else None
+        created_by_user_id = _row_val(row, "created_by_user_id")
+        assigned_doctor_ids = _parse_json_list(_row_val(row, "assigned_doctor_ids_json"))
+        is_archived = bool(_row_val(row, "is_archived", 0))
+        is_demo = bool(_row_val(row, "is_demo", 0))
+        status_val = _row_val(row, "status") or CaseStatus.created.value
 
         return ResearchCase(
             id=row["id"],
             name=row["name"],
             createdAt=row["created_at"],
             updatedAt=row["updated_at"],
-            isDemo=bool(row["is_demo"]),
-            status=CaseStatus(row["status"]),
+            isDemo=is_demo,
+            status=CaseStatus(status_val),
             demographics=demographics,
             imaging=imaging,
             segmentationJob=segmentation_job,
@@ -707,69 +1366,68 @@ class SqliteCaseStore:
             implantReferencePoints=implant_reference_points,
             planningMeasurements=planning_measurements,
             registration=registration,
+            boneQualityMetrics=bone_quality_metrics,
             reports=reports,
             viewerPreferences=viewer_preferences,
             createdByUserId=created_by_user_id,
+            assignedDoctorIds=assigned_doctor_ids,
+            isArchived=is_archived,
         )
 
     def user_can_access_case(self, user: UserProfile, case: ResearchCase) -> bool:
         """
         Evaluate read permissions for a research case:
         - Admin: full access to all cases.
-        - Doctor: access to demo cases OR cases created by this doctor.
-        - Researcher: access to de-identified research cases.
+        - Doctor: access to demo cases, cases created by this doctor, OR cases assigned to this doctor.
+        - Researcher: access to cases they created, cases assigned to them, and demo cases.
         """
         if user.role == UserRole.ADMIN:
             return True
         if case.isDemo:
             return True
         if user.role == UserRole.DOCTOR:
-            return bool(case.createdByUserId and case.createdByUserId == user.id)
+            if case.createdByUserId and case.createdByUserId == user.id:
+                return True
+            if user.id in (case.assignedDoctorIds or []):
+                return True
+            return False
         if user.role == UserRole.RESEARCHER:
-            return True
+            if case.createdByUserId and case.createdByUserId == user.id:
+                return True
+            if user.id in (case.assignedDoctorIds or []):
+                return True
+            return False
         return False
 
     def user_can_modify_case(self, user: UserProfile, case: ResearchCase) -> bool:
         """
         Evaluate mutate permissions (update, delete, upload imaging):
         - Admin: full modification access.
-        - Doctor: can modify cases they created OR demo cases. Cannot touch other doctors' private cases.
-        - Researcher: read-only access (no direct clinical edits).
+        - Doctor: can modify cases they created, cases assigned to them, or demo cases. Cannot touch other doctors' private cases.
+        - Researcher: can modify cases they created or cases assigned to them. Cannot touch unassigned cases.
         """
         if user.role == UserRole.ADMIN:
             return True
         if user.role == UserRole.DOCTOR:
             if case.createdByUserId and case.createdByUserId == user.id:
                 return True
+            if user.id in (case.assignedDoctorIds or []):
+                return True
             if case.isDemo:
+                return True
+            return False
+        if user.role == UserRole.RESEARCHER:
+            if case.createdByUserId and case.createdByUserId == user.id:
+                return True
+            if user.id in (case.assignedDoctorIds or []):
                 return True
             return False
         return False
 
     def list_cases_for_user(self, user: UserProfile, include_archived: bool = False) -> List[ResearchCase]:
         """Retrieve cases filtered according to the user's role and data isolation boundary."""
-        with self._get_connection() as conn:
-            cursor = conn.cursor()
-            if user.role == UserRole.ADMIN or user.role == UserRole.RESEARCHER:
-                if include_archived:
-                    cursor.execute("SELECT * FROM cases ORDER BY created_at DESC")
-                else:
-                    cursor.execute("SELECT * FROM cases WHERE is_archived = 0 ORDER BY created_at DESC")
-            elif user.role == UserRole.DOCTOR:
-                if include_archived:
-                    cursor.execute(
-                        "SELECT * FROM cases WHERE (is_demo = 1 OR created_by_user_id = ?) ORDER BY created_at DESC",
-                        (user.id,),
-                    )
-                else:
-                    cursor.execute(
-                        "SELECT * FROM cases WHERE is_archived = 0 AND (is_demo = 1 OR created_by_user_id = ?) ORDER BY created_at DESC",
-                        (user.id,),
-                    )
-            else:
-                return []
-            rows = cursor.fetchall()
-            return [self._row_to_case(r) for r in rows]
+        all_cases = self.list_cases(include_archived=include_archived)
+        return [c for c in all_cases if self.user_can_access_case(user, c)]
 
     def list_cases(self, include_archived: bool = False) -> List[ResearchCase]:
         with self._get_connection() as conn:
@@ -777,7 +1435,7 @@ class SqliteCaseStore:
             if include_archived:
                 cursor.execute("SELECT * FROM cases ORDER BY created_at DESC")
             else:
-                cursor.execute("SELECT * FROM cases WHERE is_archived = 0 ORDER BY created_at DESC")
+                cursor.execute("SELECT * FROM cases WHERE COALESCE(is_archived, 0) = 0 ORDER BY created_at DESC")
             rows = cursor.fetchall()
             return [self._row_to_case(r) for r in rows]
 
@@ -806,9 +1464,21 @@ class SqliteCaseStore:
                     id, name, created_at, updated_at, is_demo, status,
                     subject_id, affected_side, demographics_json,
                     imaging_json, segmentation_job_json, meshes_json,
-                    landmarks_json, measurements_json, implant_plan_json, reports_json,
-                    created_by_user_id, is_archived
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, '[]', '[]', NULL, NULL, '[]', ?, 0)
+                    landmarks_json, measurements_json, planning_measurements_json,
+                    implant_plan_json, planning_versions_json, implant_assets_json,
+                    implant_reference_points_json, registration_json, bone_quality_metrics_json,
+                    reports_json, viewer_preferences_json,
+                    created_by_user_id, assigned_doctor_ids_json, is_archived
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?,
+                    NULL, NULL, '[]',
+                    '[]', NULL, '[]',
+                    NULL, '[]', '[]',
+                    '[]', NULL, NULL,
+                    '[]', NULL,
+                    ?, '[]', 0
+                )
                 """,
                 (
                     case_id,
@@ -818,27 +1488,14 @@ class SqliteCaseStore:
                     is_demo_int,
                     CaseStatus.created.value,
                     req.demographics.researchSubjectId,
-                    req.demographics.affectedSide.value,
+                    req.demographics.affectedSide.value if hasattr(req.demographics.affectedSide, "value") else str(req.demographics.affectedSide),
                     demographics_json,
                     created_by_user_id,
                 ),
             )
             conn.commit()
 
-        return ResearchCase(
-            id=case_id,
-            name=req.name,
-            createdAt=now_iso,
-            updatedAt=now_iso,
-            isDemo=bool(req.isDemo),
-            status=CaseStatus.created,
-            demographics=req.demographics,
-            meshes=[],
-            landmarks=[],
-            reports=[],
-            createdByUserId=created_by_user_id,
-        )
-
+        return self.get_case(case_id)  # type: ignore[return-value]
 
     def update_case(self, case_id: str, updates: Dict[str, Any]) -> Optional[ResearchCase]:
         existing = self.get_case(case_id)
@@ -847,7 +1504,7 @@ class SqliteCaseStore:
 
         now_iso = datetime.now(timezone.utc).isoformat()
         name = updates.get("name", existing.name)
-        status = updates.get("status", existing.status.value)
+        status = updates.get("status", existing.status.value if hasattr(existing.status, "value") else existing.status)
         if isinstance(status, CaseStatus):
             status = status.value
 
@@ -857,44 +1514,59 @@ class SqliteCaseStore:
 
         demographics_json = json.dumps(_dump_model(demographics))
 
-        imaging = updates.get("imaging", existing.imaging)
-        imaging_json = json.dumps(imaging) if imaging is not None else None
+        imaging = updates.get("imaging", getattr(existing, "imaging", None))
+        imaging_json = _dump_json_value(imaging, None)
 
-        segmentation_job = updates.get("segmentationJob", existing.segmentationJob)
-        segmentation_job_json = json.dumps(segmentation_job) if segmentation_job is not None else None
+        segmentation_job = updates.get("segmentationJob", getattr(existing, "segmentationJob", None))
+        segmentation_job_json = _dump_json_value(segmentation_job, None)
 
-        meshes = updates.get("meshes", existing.meshes)
-        meshes_json = json.dumps(meshes) if meshes is not None else "[]"
+        meshes = updates.get("meshes", getattr(existing, "meshes", []))
+        meshes_json = _dump_json_value(meshes, "[]")
 
-        landmarks = updates.get("landmarks", existing.landmarks)
-        landmarks_json = json.dumps(landmarks) if landmarks is not None else "[]"
+        landmarks = updates.get("landmarks", getattr(existing, "landmarks", []))
+        landmarks_json = _dump_json_value(landmarks, "[]")
 
-        measurements = updates.get("measurements", existing.measurements)
-        measurements_json = json.dumps(measurements) if measurements is not None else None
+        measurements = updates.get("measurements", getattr(existing, "measurements", None))
+        measurements_json = _dump_json_value(measurements, None)
 
-        implant_plan = updates.get("implantPlan", existing.implantPlan)
-        implant_plan_json = json.dumps(implant_plan) if implant_plan is not None else None
+        implant_plan = updates.get("implantPlan", getattr(existing, "implantPlan", None))
+        implant_plan_json = _dump_json_value(implant_plan, None)
 
-        planning_versions = updates.get("planningVersions", existing.planningVersions)
-        planning_versions_json = json.dumps(planning_versions) if planning_versions is not None else "[]"
+        planning_versions = updates.get("planningVersions", getattr(existing, "planningVersions", []))
+        planning_versions_json = _dump_json_value(planning_versions, "[]")
 
-        registration = updates.get("registration", existing.registration)
-        registration_json = json.dumps(registration) if registration is not None else None
+        implant_assets = updates.get("implantAssets", getattr(existing, "implantAssets", []))
+        implant_assets_json = _dump_json_value(implant_assets, "[]")
 
-        implant_assets = updates.get("implantAssets", existing.implantAssets)
-        implant_assets_json = json.dumps(implant_assets) if implant_assets is not None else "[]"
+        implant_reference_points = updates.get("implantReferencePoints", getattr(existing, "implantReferencePoints", []))
+        implant_reference_points_json = _dump_json_value(implant_reference_points, "[]")
 
-        implant_reference_points = updates.get("implantReferencePoints", existing.implantReferencePoints)
-        implant_reference_points_json = json.dumps(implant_reference_points) if implant_reference_points is not None else "[]"
+        planning_measurements = updates.get("planningMeasurements", getattr(existing, "planningMeasurements", []))
+        planning_measurements_json = _dump_json_value(planning_measurements, "[]")
 
-        planning_measurements = updates.get("planningMeasurements", existing.planningMeasurements)
-        planning_measurements_json = json.dumps(planning_measurements) if planning_measurements is not None else "[]"
+        registration = updates.get("registration", getattr(existing, "registration", None))
+        registration_json = _dump_json_value(registration, None)
 
-        reports = updates.get("reports", existing.reports)
-        reports_json = json.dumps(reports) if reports is not None else "[]"
+        bone_quality_metrics = updates.get("boneQualityMetrics", getattr(existing, "boneQualityMetrics", None))
+        bone_quality_metrics_json = _dump_json_value(bone_quality_metrics, None)
 
-        viewer_preferences = updates.get("viewerPreferences", existing.viewerPreferences)
-        viewer_preferences_json = json.dumps(viewer_preferences) if viewer_preferences is not None else None
+        reports = updates.get("reports", getattr(existing, "reports", []))
+        reports_json = _dump_json_value(reports, "[]")
+
+        viewer_preferences = updates.get("viewerPreferences", getattr(existing, "viewerPreferences", None))
+        viewer_preferences_json = _dump_json_value(viewer_preferences, None)
+
+        assigned_doctor_ids = updates.get("assignedDoctorIds", getattr(existing, "assignedDoctorIds", []))
+        assigned_doctor_ids_json = _dump_json_value(assigned_doctor_ids, "[]")
+
+        is_archived = bool(updates.get("isArchived", getattr(existing, "isArchived", False)))
+        is_archived_int = 1 if is_archived else 0
+
+        affected_side_val = (
+            demographics.affectedSide.value
+            if hasattr(demographics.affectedSide, "value")
+            else str(demographics.affectedSide)
+        )
 
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -914,12 +1586,15 @@ class SqliteCaseStore:
                     measurements_json = ?,
                     implant_plan_json = ?,
                     planning_versions_json = ?,
-                    registration_json = ?,
                     implant_assets_json = ?,
                     implant_reference_points_json = ?,
                     planning_measurements_json = ?,
+                    registration_json = ?,
+                    bone_quality_metrics_json = ?,
                     reports_json = ?,
-                    viewer_preferences_json = ?
+                    viewer_preferences_json = ?,
+                    assigned_doctor_ids_json = ?,
+                    is_archived = ?
                 WHERE id = ?
                 """,
                 (
@@ -927,7 +1602,7 @@ class SqliteCaseStore:
                     now_iso,
                     status,
                     demographics.researchSubjectId,
-                    demographics.affectedSide.value,
+                    affected_side_val,
                     demographics_json,
                     imaging_json,
                     segmentation_job_json,
@@ -936,12 +1611,15 @@ class SqliteCaseStore:
                     measurements_json,
                     implant_plan_json,
                     planning_versions_json,
-                    registration_json,
                     implant_assets_json,
                     implant_reference_points_json,
                     planning_measurements_json,
+                    registration_json,
+                    bone_quality_metrics_json,
                     reports_json,
                     viewer_preferences_json,
+                    assigned_doctor_ids_json,
+                    is_archived_int,
                     case_id,
                 ),
             )
@@ -950,9 +1628,18 @@ class SqliteCaseStore:
         return self.get_case(case_id)
 
     def archive_case(self, case_id: str) -> bool:
+        now_iso = datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("UPDATE cases SET is_archived = 1 WHERE id = ?", (case_id,))
+            cursor.execute("UPDATE cases SET is_archived = 1, updated_at = ? WHERE id = ?", (now_iso, case_id))
+            conn.commit()
+            return cursor.rowcount > 0
+
+    def unarchive_case(self, case_id: str) -> bool:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("UPDATE cases SET is_archived = 0, updated_at = ? WHERE id = ?", (now_iso, case_id))
             conn.commit()
             return cursor.rowcount > 0
 
@@ -1048,13 +1735,13 @@ class SqliteCaseStore:
             "userId": row["user_id"],
             "userEmail": row["user_email"],
             "segmentationVersion": row["segmentation_version"],
-            "landmarks": json.loads(row["landmark_state_json"] or "[]"),
-            "implantPlan": json.loads(row["implant_state_json"] or "{}"),
-            "measurements": json.loads(row["measurement_state_json"] or "[]"),
-            "modelRefs": json.loads(row["model_refs_json"] or "[]"),
+            "landmarks": _parse_json_list(row["landmark_state_json"]),
+            "implantPlan": _parse_json_optional(row["implant_state_json"], {}),
+            "measurements": _parse_json_list(row["measurement_state_json"]),
+            "modelRefs": _parse_json_list(row["model_refs_json"]),
             "changeDescription": row["change_description"],
         }
 
 
-# Default singleton instance bound to settings.DATABASE_PATH
-case_store = SqliteCaseStore()
+# Lifecycle management is handled via backend.app.storage.init_storage() / get_case_store()
+case_store = None

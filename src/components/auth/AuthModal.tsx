@@ -3,9 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
-import { UserRole } from '../../types/auth';
+import { UserRole, VerifyInvitationResponse } from '../../types/auth';
+import { apiClient, isProductionBackendUrl } from '../../services/apiClient';
 import {
   X,
   Lock,
@@ -28,18 +29,21 @@ export type AuthModalView =
   | 'forgot_password'
   | 'reset_password'
   | 'profile'
-  | 'change_password';
+  | 'change_password'
+  | 'accept_invitation';
 
 interface AuthModalProps {
   isOpen: boolean;
   onClose: () => void;
   initialView?: AuthModalView;
+  invitationToken?: string;
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
   onClose,
   initialView = 'login',
+  invitationToken: initialInvitationToken = '',
 }) => {
   const { user, login, logout, forgotPassword, resetPassword, changePassword } = useAuth();
   const [view, setView] = useState<AuthModalView>(initialView);
@@ -52,10 +56,48 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [confirmPassword, setConfirmPassword] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
 
+  // Invitation acceptance states
+  const [invitationToken, setInvitationToken] = useState(initialInvitationToken);
+  const [inviteVerification, setInviteVerification] = useState<VerifyInvitationResponse | null>(null);
+  const [inviteFullName, setInviteFullName] = useState('');
+
   // Status feedback
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setView(initialView);
+  }, [initialView]);
+
+  useEffect(() => {
+    if (initialInvitationToken) {
+      setInvitationToken(initialInvitationToken);
+      verifyToken(initialInvitationToken);
+    }
+  }, [initialInvitationToken]);
+
+  const verifyToken = async (tokenToVerify: string) => {
+    if (!tokenToVerify) return;
+    setIsLoading(true);
+    setErrorMsg(null);
+    const res = await apiClient.verifyInvitation(tokenToVerify);
+    setIsLoading(false);
+    if (res.data && res.data.valid) {
+      setInviteVerification(res.data);
+      setInviteFullName(res.data.fullName || '');
+      setEmail(res.data.email || '');
+      setView('accept_invitation');
+    } else {
+      setErrorMsg(
+        res.data?.message ||
+          res.data?.error ||
+          res.error ||
+          'Invitation link is invalid, expired, or already used.'
+      );
+      setView('accept_invitation');
+    }
+  };
 
   if (!isOpen) return null;
 
@@ -172,6 +214,48 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }, 400);
   };
 
+  const handleAcceptInvitation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!invitationToken) {
+      setErrorMsg('No invitation token provided.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setErrorMsg('Passwords do not match.');
+      return;
+    }
+    if (newPassword.length < 8) {
+      setErrorMsg('Password must be at least 8 characters.');
+      return;
+    }
+
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setIsLoading(true);
+
+    const res = await apiClient.acceptInvitation({
+      token: invitationToken,
+      password: newPassword,
+      fullName: inviteFullName || undefined,
+    });
+
+    if (res.data) {
+      setSuccessMsg('Account created and verified! Signing you in...');
+      const loginRes = await login(email, newPassword);
+      setIsLoading(false);
+      if (loginRes.success) {
+        setTimeout(() => {
+          onClose();
+        }, 800);
+      } else {
+        setView('login');
+      }
+    } else {
+      setIsLoading(false);
+      setErrorMsg(res.error || 'Failed to accept invitation. Token may be expired or already used.');
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs select-none">
       <div className="relative w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-6 overflow-hidden">
@@ -194,9 +278,32 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 Sign In to ShoulderTwin
               </h2>
             </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mb-5">
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-3">
               Access patient CT series, patient-specific 3D reconstructions, and clinical plans.
             </p>
+
+            {/* Target Backend Environment Indicator */}
+            {(() => {
+              const targetUrl = apiClient.getConfig().baseUrl || 'Same-Origin Proxy (/api)';
+              const isProdTarget = isProductionBackendUrl(apiClient.getConfig().baseUrl);
+              return (
+                <div className="mb-4 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] flex items-center justify-between gap-2">
+                  <span className="text-slate-500 dark:text-slate-400 font-medium shrink-0">
+                    Target Backend:
+                  </span>
+                  <span
+                    className={`font-mono truncate ${
+                      isProdTarget
+                        ? 'text-amber-700 dark:text-amber-400 font-semibold'
+                        : 'text-teal-700 dark:text-teal-400 font-semibold'
+                    }`}
+                    title={targetUrl}
+                  >
+                    {isProdTarget ? 'Production' : 'Local Dev'} · {targetUrl}
+                  </span>
+                </div>
+              );
+            })()}
 
             {errorMsg && (
               <div className="p-3 mb-4 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
@@ -270,11 +377,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </button>
             </form>
 
-            {/* Quick Demo Accounts Switcher (Gated exclusively to development mode) */}
-            {import.meta.env.DEV && (
+            {/* Quick Demo Accounts Switcher (Strictly restricted to non-production local dev backends) */}
+            {import.meta.env.DEV && !isProductionBackendUrl(apiClient.getConfig().baseUrl) && (
               <div className="mt-6 pt-4 border-t border-slate-100 dark:border-slate-800">
                 <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">
-                  Development Verification Accounts:
+                  Development Verification Accounts (Local Backend Only):
                 </div>
                 <div className="space-y-1.5">
                   <button
@@ -313,6 +420,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <span className="text-[10px] text-teal-700 dark:text-teal-400 font-medium">Use Account →</span>
                   </button>
                 </div>
+              </div>
+            )}
+
+            {isProductionBackendUrl(apiClient.getConfig().baseUrl) && (
+              <div className="mt-5 p-3 rounded-lg bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 text-[11px] text-amber-800 dark:text-amber-300 leading-relaxed">
+                <strong>Production Authentication Active:</strong> Synthetic development accounts are disabled on production backends. Sign in using the Administrator credentials provisioned via <code className="font-mono">INITIAL_ADMIN_EMAIL</code> or an invited clinician account.
               </div>
             )}
           </div>
@@ -608,7 +721,140 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </form>
           </div>
         )}
+
+        {/* View 6: ACCEPT INVITATION */}
+        {view === 'accept_invitation' && (
+          <div>
+            <div className="flex items-center gap-2 mb-1">
+              <div className="w-7 h-7 rounded-lg bg-teal-50 dark:bg-teal-950/60 border border-teal-200 dark:border-teal-800 flex items-center justify-center text-teal-700 dark:text-teal-400">
+                <ShieldCheck className="w-3.5 h-3.5" />
+              </div>
+              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                Accept Clinical Invitation
+              </h2>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-4">
+              Complete your physician onboarding and establish your secure credentials.
+            </p>
+
+            {errorMsg && (
+              <div className="p-3 mb-3 rounded-lg bg-rose-50 dark:bg-rose-950/30 border border-rose-200 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{errorMsg}</span>
+              </div>
+            )}
+            {successMsg && (
+              <div className="p-3 mb-3 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 text-xs text-emerald-700 dark:text-emerald-300 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>{successMsg}</span>
+              </div>
+            )}
+
+            {!invitationToken && !inviteVerification && (
+              <div className="space-y-3">
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Enter Invitation Token
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={invitationToken}
+                    onChange={(e) => setInvitationToken(e.target.value)}
+                    placeholder="Paste your invitation token here"
+                    className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-xs font-mono"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => verifyToken(invitationToken)}
+                    disabled={!invitationToken || isLoading}
+                    className="px-3 py-2 bg-teal-700 hover:bg-teal-800 text-white rounded-lg text-xs font-medium"
+                  >
+                    Verify
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {inviteVerification && (
+              <form onSubmit={handleAcceptInvitation} className="space-y-3">
+                <div className="p-3 bg-teal-50/50 dark:bg-teal-950/30 border border-teal-200 dark:border-teal-800 rounded-xl space-y-1 text-xs">
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Registered Email:</span>
+                    <span className="font-mono font-medium text-slate-900 dark:text-slate-100">{email}</span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500">Assigned Role:</span>
+                    <span className="font-semibold text-teal-700 capitalize">{inviteVerification.role || 'Doctor'}</span>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={inviteFullName}
+                    onChange={(e) => setInviteFullName(e.target.value)}
+                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-xs"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Establish Secure Password (min 8 chars)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                    Confirm Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="••••••••••••"
+                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={isLoading}
+                  className="w-full py-2.5 text-xs font-semibold bg-teal-700 text-white rounded-lg hover:bg-teal-800 mt-2 flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {isLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                  <span>Activate Account & Sign In</span>
+                </button>
+              </form>
+            )}
+
+            <div className="mt-3 text-center">
+              <button
+                type="button"
+                onClick={() => setView('login')}
+                className="text-[11px] text-slate-500 hover:text-slate-800 hover:underline"
+              >
+                Already registered? Return to Sign In
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     </div>
+
   );
 };

@@ -8,6 +8,7 @@ import { ResearchCase, CaseStatus } from '../../types/case';
 import { NavRoute } from '../layout/Sidebar';
 import { StatusBadge } from '../common/StatusBadge';
 import { ANATOMY_IMAGES } from '../../assets/anatomyImages';
+import { useAuth } from '../../context/AuthContext';
 import {
   FolderPlus,
   Search,
@@ -58,9 +59,11 @@ export const CasesView: React.FC<CasesViewProps> = ({
   backendError = null,
   onRefresh,
 }) => {
+  const { user } = useAuth();
   const [searchQuery, setSearchQuery] = useState('');
   const [filterIndication, setFilterIndication] = useState<string>('all');
   const [filterSide, setFilterSide] = useState<string>('all');
+  const [filterOwnership, setFilterOwnership] = useState<'all' | 'assigned' | 'created' | 'demo'>('all');
   const [isEditing, setIsEditing] = useState(false);
   const [editName, setEditName] = useState('');
   const [editIndication, setEditIndication] = useState<ResearchCase['demographics']['indication']>('Primary Osteoarthritis');
@@ -81,7 +84,16 @@ export const CasesView: React.FC<CasesViewProps> = ({
     const matchesSide =
       filterSide === 'all' || c.demographics.affectedSide === filterSide;
 
-    return matchesSearch && matchesIndication && matchesSide;
+    let matchesOwnership = true;
+    if (filterOwnership === 'assigned') {
+      matchesOwnership = !!user?.id && (c.assignedDoctorIds || []).includes(user.id);
+    } else if (filterOwnership === 'created') {
+      matchesOwnership = !!user?.id && c.createdByUserId === user.id;
+    } else if (filterOwnership === 'demo') {
+      matchesOwnership = !!c.isDemo;
+    }
+
+    return matchesSearch && matchesIndication && matchesSide && matchesOwnership;
   });
 
   const exportCaseJSON = (c: ResearchCase) => {
@@ -201,6 +213,22 @@ export const CasesView: React.FC<CasesViewProps> = ({
               <option value="left">Left</option>
             </select>
           </div>
+
+          {user && (
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] text-slate-500 font-mono">ACCESS:</span>
+              <select
+                value={filterOwnership}
+                onChange={(e) => setFilterOwnership(e.target.value as any)}
+                className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md px-2.5 py-1 text-slate-700 dark:text-slate-300 text-xs focus:outline-hidden"
+              >
+                <option value="all">All Accessible</option>
+                <option value="assigned">Assigned to Me</option>
+                <option value="created">Created by Me</option>
+                <option value="demo">Demo Reference</option>
+              </select>
+            </div>
+          )}
         </div>
       </div>
 
@@ -260,7 +288,7 @@ export const CasesView: React.FC<CasesViewProps> = ({
                         }`}
                       >
                         <td className="px-4 py-3 font-mono font-medium text-slate-900 dark:text-slate-100">
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span>{c.id}</span>
                             {c.isDemo ? (
                               <span className="text-[9px] text-amber-700 dark:text-amber-400 border border-amber-500/40 px-1 rounded font-sans">
@@ -268,7 +296,22 @@ export const CasesView: React.FC<CasesViewProps> = ({
                               </span>
                             ) : (
                               <span className="text-[9px] text-emerald-700 dark:text-emerald-400 border border-emerald-500/40 px-1 rounded font-sans">
-                                SQLITE
+                                LIVE
+                              </span>
+                            )}
+                            {user?.id && (c.assignedDoctorIds || []).includes(user.id) && (
+                              <span className="text-[9px] bg-teal-100 text-teal-800 dark:bg-teal-950/60 dark:text-teal-300 border border-teal-300 dark:border-teal-700 px-1.5 py-0.2 rounded font-sans font-semibold">
+                                ASSIGNED
+                              </span>
+                            )}
+                            {user?.id && c.createdByUserId === user.id && (
+                              <span className="text-[9px] bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-300 dark:border-blue-700 px-1.5 py-0.2 rounded font-sans font-semibold">
+                                CREATED BY YOU
+                              </span>
+                            )}
+                            {user?.role === 'admin' && (c.assignedDoctorIds || []).length > 0 && (
+                              <span className="text-[9px] bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-300 dark:border-slate-700 px-1 rounded font-sans">
+                                {(c.assignedDoctorIds || []).length} MD
                               </span>
                             )}
                           </div>

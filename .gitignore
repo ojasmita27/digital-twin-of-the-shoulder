@@ -13,4 +13,15 @@ __pycache__/
 data/imaging/
 data/models/
 data/shoulder_twin.db
+data/*.db
+*.db
+*.sqlite
+*.sqlite3
+*.dcm
+*.stl
+*.vtk
+*.obj
+*.ply
 .env
+.env.local
+.env.*.local

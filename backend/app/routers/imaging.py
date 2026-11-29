@@ -13,7 +13,7 @@ from typing import List, Optional, Dict, Any, Tuple
 from fastapi import APIRouter, UploadFile, File, HTTPException, status, Header, Request
 from pydantic import BaseModel
 
-from ..storage import case_store
+from ..storage import get_case_store
 from ..models.user import UserProfile, UserRole
 from ..dependencies import get_current_user, require_role
 from ..services.dicom_service import (
@@ -99,11 +99,11 @@ class SegmentationCorrection(BaseModel):
 
 
 def _owned_case_for_modify(case_id: str, authorization: Optional[str]):
-    user = require_role([UserRole.DOCTOR, UserRole.ADMIN])(authorization)
-    case = case_store.get_case(case_id)
+    user = require_role([UserRole.DOCTOR, UserRole.RESEARCHER, UserRole.ADMIN])(authorization)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Research case '{case_id}' was not found in storage.")
-    if not case_store.user_can_modify_case(user, case):
+    if not get_case_store().user_can_modify_case(user, case):
         raise HTTPException(status_code=403, detail=f"Access denied for research case '{case_id}'.")
     return user, case
 
@@ -268,16 +268,16 @@ async def upload_case_dicom(
     Requires Doctor (owner) or Admin privileges.
     Enforces case ownership isolation.
     """
-    user = require_role([UserRole.DOCTOR, UserRole.ADMIN])(authorization)
+    user = require_role([UserRole.DOCTOR, UserRole.RESEARCHER, UserRole.ADMIN])(authorization)
 
-    case = case_store.get_case(case_id)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Research case '{case_id}' was not found in storage.",
         )
 
-    if not case_store.user_can_modify_case(user, case):
+    if not get_case_store().user_can_modify_case(user, case):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Access denied. You do not have permission to upload imaging to case '{case_id}'.",
@@ -325,7 +325,7 @@ async def upload_case_dicom(
         "dimensionsVoxels": response.dimensionsVoxels,
     }
 
-    case_store.update_case(
+    get_case_store().update_case(
         case_id,
         {
             "imaging": imaging_record,
@@ -333,7 +333,7 @@ async def upload_case_dicom(
         },
     )
 
-    case_store.log_audit(
+    get_case_store().log_audit(
         action="DICOM_SERIES_UPLOADED",
         resource_type="imaging",
         resource_id=case_id,
@@ -475,7 +475,7 @@ async def segment_case_ct(
         "processingError": None,
         "limitations": "Prototype threshold and watershed/connected-component segmentation; requires user inspection and correction before clinical use.",
     }
-    case_store.update_case(case_id, {"segmentationJob": job, "status": "segmentation_completed"})
+    get_case_store().update_case(case_id, {"segmentationJob": job, "status": "segmentation_completed"})
     return job
 
 
@@ -485,10 +485,10 @@ async def get_case_segmentation(
     authorization: Optional[str] = Header(None),
 ):
     user = get_current_user(authorization)
-    case = case_store.get_case(case_id)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Research case '{case_id}' was not found in storage.")
-    if not case_store.user_can_access_case(user, case):
+    if not get_case_store().user_can_access_case(user, case):
         raise HTTPException(status_code=403, detail=f"Access denied for research case '{case_id}'.")
     return case.segmentationJob or {}
 
@@ -507,10 +507,10 @@ async def get_segmentation_preview(
     authorization: Optional[str] = Header(None),
 ):
     user = get_current_user(authorization)
-    case = case_store.get_case(case_id)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Research case '{case_id}' was not found in storage.")
-    if not case_store.user_can_access_case(user, case):
+    if not get_case_store().user_can_access_case(user, case):
         raise HTTPException(status_code=403, detail=f"Access denied for research case '{case_id}'.")
     try:
         import numpy as np
@@ -665,7 +665,7 @@ async def correct_case_segmentation(
             "manualCorrections": [*(job.get("manualCorrections") or []), correction.model_dump()],
             "reconstructionStatus": "outdated",
         })
-        case_store.update_case(case_id, {"segmentationJob": job, "status": "segmentation_completed"})
+        get_case_store().update_case(case_id, {"segmentationJob": job, "status": "segmentation_completed"})
         return job
     except (DicomValidationError, OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"Segmentation correction failed: {exc}") from exc
@@ -752,7 +752,7 @@ async def reconstruct_case_ct(
         raise HTTPException(status_code=422, detail=f"Reconstruction failed: {exc}") from exc
 
     primary_mesh = generated_meshes[0]
-    case_store.update_case(case_id, {
+    get_case_store().update_case(case_id, {
         "meshes": [*case.meshes, *generated_meshes],
         "status": "models_generated",
         "segmentationJob": {
@@ -791,14 +791,14 @@ def get_case_imaging(
 ):
     """Retrieve ingested imaging metadata for a specific research case."""
     user = get_current_user(authorization)
-    case = case_store.get_case(case_id)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Research case '{case_id}' was not found in storage.",
         )
 
-    if not case_store.user_can_access_case(user, case):
+    if not get_case_store().user_can_access_case(user, case):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Access denied. You do not have permission to view imaging for case '{case_id}'.",
@@ -817,10 +817,10 @@ async def get_case_bone_quality(
 ):
     """Compute regional CT attenuation (HU) statistics for scapula and humerus masks."""
     user = get_current_user(authorization)
-    case = case_store.get_case(case_id)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Research case '{case_id}' was not found in storage.")
-    if not case_store.user_can_access_case(user, case):
+    if not get_case_store().user_can_access_case(user, case):
         raise HTTPException(status_code=403, detail="Access denied.")
     if not case.segmentationJob:
         raise HTTPException(status_code=400, detail="Run and save segmentation before analyzing bone quality.")
@@ -848,7 +848,7 @@ async def get_case_bone_quality(
             mid_hu=midHu,
             high_hu=highHu,
         )
-        case_store.update_case(case_id, {"boneQualityMetrics": metrics})
+        get_case_store().update_case(case_id, {"boneQualityMetrics": metrics})
         return metrics
     except (DicomValidationError, OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"Bone quality analysis failed: {exc}") from exc
@@ -906,7 +906,7 @@ async def detect_case_landmarks(
             })
 
         combined_landmarks = existing_manual + new_landmarks
-        case_store.update_case(case_id, {"landmarks": combined_landmarks})
+        get_case_store().update_case(case_id, {"landmarks": combined_landmarks})
         return {
             **detection,
             "landmarks": combined_landmarks,
@@ -927,12 +927,12 @@ def list_case_versions(
 ):
     """List immutable digital twin version snapshots for a case."""
     user = get_current_user(authorization)
-    case = case_store.get_case(case_id)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Research case '{case_id}' was not found in storage.")
-    if not case_store.user_can_access_case(user, case):
+    if not get_case_store().user_can_access_case(user, case):
         raise HTTPException(status_code=403, detail="Access denied.")
-    return {"versions": case_store.list_digital_twin_versions(case_id)}
+    return {"versions": get_case_store().list_digital_twin_versions(case_id)}
 
 
 @router.post("/cases/{case_id}/versions", status_code=201)
@@ -949,7 +949,7 @@ def create_case_version(
         for m in (case.meshes or [])
         if not m.get("isDemoMesh")
     ]
-    version = case_store.create_digital_twin_version(
+    version = get_case_store().create_digital_twin_version(
         case_id=case_id,
         user_id=user.get("id"),
         user_email=user.get("email"),
@@ -972,13 +972,13 @@ def compare_case_versions(
 ):
     """Compare two immutable digital twin versions for a case."""
     user = get_current_user(authorization)
-    case = case_store.get_case(case_id)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Research case '{case_id}' was not found in storage.")
-    if not case_store.user_can_access_case(user, case):
+    if not get_case_store().user_can_access_case(user, case):
         raise HTTPException(status_code=403, detail="Access denied.")
-    ver1 = case_store.get_digital_twin_version(case_id, v1)
-    ver2 = case_store.get_digital_twin_version(case_id, v2)
+    ver1 = get_case_store().get_digital_twin_version(case_id, v1)
+    ver2 = get_case_store().get_digital_twin_version(case_id, v2)
     if not ver1 or not ver2:
         raise HTTPException(status_code=404, detail="One or both requested versions were not found.")
 
@@ -1006,11 +1006,11 @@ def restore_case_version(
 ):
     """Restore case landmarks, implant plan, and measurements from an immutable version snapshot."""
     user, case = _owned_case_for_modify(case_id, authorization)
-    target = case_store.get_digital_twin_version(case_id, version_number)
+    target = get_case_store().get_digital_twin_version(case_id, version_number)
     if not target:
         raise HTTPException(status_code=404, detail=f"Version {version_number} not found for case '{case_id}'.")
 
-    updated = case_store.update_case(
+    updated = get_case_store().update_case(
         case_id,
         {
             "landmarks": target.get("landmarks") or [],
@@ -1035,10 +1035,10 @@ def download_case_pdf_report(
     from ..services.pdf_service import generate_case_pdf_bytes
 
     user = get_current_user(authorization)
-    case = case_store.get_case(case_id)
+    case = get_case_store().get_case(case_id)
     if not case:
         raise HTTPException(status_code=404, detail=f"Research case '{case_id}' was not found in storage.")
-    if not case_store.user_can_access_case(user, case):
+    if not get_case_store().user_can_access_case(user, case):
         raise HTTPException(status_code=403, detail="Access denied.")
 
     case_dict = case.model_dump() if hasattr(case, "model_dump") else dict(case)

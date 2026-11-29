@@ -5,11 +5,16 @@ Implements the same interface as SqliteCaseStore with explicit versioned migrati
 from __future__ import annotations
 
 import json
+import logging
 import os
+import secrets
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 from ..config import settings
 from ..models.case import (
@@ -34,31 +39,86 @@ from ..services.auth_service import (
 )
 
 
+def _dump_model(model: Any) -> Dict[str, Any]:
+    if hasattr(model, "model_dump"):
+        return model.model_dump()
+    if hasattr(model, "dict"):
+        return model.dict()
+    if isinstance(model, dict):
+        return model
+    return dict(model)
+
+
+def _dump_json_value(value: Any, default_json: Optional[str]) -> Optional[str]:
+    if value is None:
+        return default_json
+    if isinstance(value, list):
+        serialized = [_dump_model(item) if not isinstance(item, (dict, list, str, int, float, bool)) and item is not None else item for item in value]
+        return json.dumps(serialized)
+    if isinstance(value, dict):
+        return json.dumps(value)
+    return json.dumps(_dump_model(value))
+
+
+def _parse_json_list(raw: Any) -> List[Any]:
+    """Parse JSON list safely, converting NULL, empty strings, and literal JSON 'null' into []."""
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        return raw
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list):
+        return []
+    return parsed
+
+
+def _parse_json_optional(raw: Any, default: Any = None) -> Any:
+    """Parse nullable JSON payloads safely."""
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, (dict, list)):
+        return raw
+    parsed = json.loads(raw)
+    if parsed is None:
+        return default
+    return parsed
+
+
 class PostgresCaseStore:
-    """PostgreSQL-backed store with connection pooling and versioned schema migrations."""
+    """PostgreSQL-backed store with deferred connection pooling and versioned schema migrations."""
 
     def __init__(self, dsn: str):
-        try:
-            from psycopg.rows import dict_row
-            from psycopg_pool import ConnectionPool
-        except ImportError as exc:
-            raise RuntimeError(
-                "psycopg[binary] and psycopg-pool are required when DATABASE_URL is set."
-            ) from exc
-
+        """Construct the store configuration without opening connections or running migrations."""
         self._dsn = dsn
-        self._pool = ConnectionPool(
-            conninfo=dsn,
-            min_size=1,
-            max_size=10,
-            kwargs={"row_factory": dict_row},
-            open=True,
-        )
-        self._init_db()
+        self._pool = None
+        self._pool_lock = threading.Lock()
+        self._initialized = False
+
+    def _ensure_pool(self):
+        with self._pool_lock:
+            if self._pool is not None:
+                return self._pool
+            try:
+                from psycopg.rows import dict_row
+                from psycopg_pool import ConnectionPool
+            except ImportError as exc:
+                raise RuntimeError(
+                    "psycopg[binary] and psycopg-pool are required when DATABASE_URL is set."
+                ) from exc
+
+            self._pool = ConnectionPool(
+                conninfo=self._dsn,
+                min_size=1,
+                max_size=10,
+                kwargs={"row_factory": dict_row},
+                open=True,
+            )
+            return self._pool
 
     @contextmanager
     def _get_connection(self):
-        with self._pool.connection() as conn:
+        pool = self._ensure_pool()
+        with pool.connection() as conn:
             try:
                 yield conn
                 conn.commit()
@@ -67,11 +127,17 @@ class PostgresCaseStore:
                 raise
 
     def close(self) -> None:
-        if hasattr(self, "_pool") and self._pool is not None:
-            self._pool.close()
+        with self._pool_lock:
+            if getattr(self, "_pool", None) is not None:
+                try:
+                    self._pool.close()
+                finally:
+                    self._pool = None
+            self._initialized = False
 
-    def _init_db(self) -> None:
-        """Apply explicit versioned PostgreSQL schema migrations safely under concurrency."""
+    def initialize(self) -> None:
+        """Open connection pool if needed, apply explicit versioned PostgreSQL migrations, and bootstrap users."""
+        self._ensure_pool()
         with self._get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT pg_advisory_xact_lock(84729104)")
@@ -110,19 +176,18 @@ class PostgresCaseStore:
                             planning_versions_json TEXT NOT NULL DEFAULT '[]',
                             implant_assets_json TEXT NOT NULL DEFAULT '[]',
                             implant_reference_points_json TEXT NOT NULL DEFAULT '[]',
+                            registration_json TEXT,
+                            bone_quality_metrics_json TEXT,
                             reports_json TEXT NOT NULL DEFAULT '[]',
                             viewer_preferences_json TEXT,
                             created_by_user_id TEXT,
+                            assigned_doctor_ids_json TEXT NOT NULL DEFAULT '[]',
                             is_archived BOOLEAN NOT NULL DEFAULT FALSE
                         )
                         """
                     )
-                    cur.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_cases_created_at ON cases(created_at DESC)"
-                    )
-                    cur.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_cases_subject_id ON cases(subject_id)"
-                    )
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_cases_created_at ON cases(created_at DESC)")
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_cases_subject_id ON cases(subject_id)")
 
                     cur.execute(
                         """
@@ -186,9 +251,7 @@ class PostgresCaseStore:
                         )
                         """
                     )
-                    cur.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_logs(created_at DESC)"
-                    )
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_logs(created_at DESC)")
 
                     cur.execute(
                         """
@@ -209,9 +272,7 @@ class PostgresCaseStore:
                         )
                         """
                     )
-                    cur.execute(
-                        "CREATE INDEX IF NOT EXISTS idx_dt_versions_case ON digital_twin_versions(case_id, version_number DESC)"
-                    )
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_dt_versions_case ON digital_twin_versions(case_id, version_number DESC)")
 
                     cur.execute(
                         "INSERT INTO schema_migrations (version, description, applied_at) VALUES (%s, %s, %s) ON CONFLICT (version) DO NOTHING",
@@ -219,7 +280,6 @@ class PostgresCaseStore:
                     )
 
                 if current_version < 2:
-                    # Migration 2: ensure users, cases, and password_resets have all SQLite parity columns
                     cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS updated_at TEXT")
                     cur.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at TEXT")
                     cur.execute("UPDATE users SET updated_at = created_at WHERE updated_at IS NULL")
@@ -236,21 +296,96 @@ class PostgresCaseStore:
                         (2, "Add SQLite parity columns to users and cases", datetime.now(timezone.utc).isoformat()),
                     )
 
+                if current_version < 3:
+                    cur.execute("ALTER TABLE cases ADD COLUMN IF NOT EXISTS assigned_doctor_ids_json TEXT NOT NULL DEFAULT '[]'")
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS invitations (
+                            id TEXT PRIMARY KEY,
+                            token TEXT UNIQUE NOT NULL,
+                            email TEXT NOT NULL,
+                            full_name TEXT NOT NULL,
+                            role TEXT NOT NULL,
+                            title TEXT,
+                            specialty TEXT,
+                            organization TEXT,
+                            assigned_case_ids_json TEXT NOT NULL DEFAULT '[]',
+                            created_by_user_id TEXT,
+                            created_at TEXT NOT NULL,
+                            expires_at TEXT NOT NULL,
+                            is_used BOOLEAN NOT NULL DEFAULT FALSE
+                        )
+                        """
+                    )
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_invitations_token ON invitations(token)")
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_invitations_email ON invitations(email)")
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description, applied_at) VALUES (%s, %s, %s) ON CONFLICT (version) DO UPDATE SET description = EXCLUDED.description",
+                        (3, "Add invitations and doctor case assignments", datetime.now(timezone.utc).isoformat()),
+                    )
+
+                if current_version < 4:
+                    cur.execute("ALTER TABLE cases ADD COLUMN IF NOT EXISTS viewer_preferences_json TEXT")
+                    cur.execute("ALTER TABLE cases ADD COLUMN IF NOT EXISTS created_by_user_id TEXT")
+                    cur.execute("ALTER TABLE cases ADD COLUMN IF NOT EXISTS is_archived BOOLEAN NOT NULL DEFAULT FALSE")
+                    cur.execute("ALTER TABLE cases ADD COLUMN IF NOT EXISTS registration_json TEXT")
+                    cur.execute("ALTER TABLE cases ADD COLUMN IF NOT EXISTS bone_quality_metrics_json TEXT")
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description, applied_at) VALUES (%s, %s, %s) ON CONFLICT (version) DO UPDATE SET description = EXCLUDED.description",
+                        (4, "Add registration_json, bone_quality_metrics_json, and backfill ownership/archive columns", datetime.now(timezone.utc).isoformat()),
+                    )
+
         self._seed_default_users()
         self._bootstrap_initial_admin()
+        self._initialized = True
+
+    def _init_db(self) -> None:
+        """Backward-compatible alias delegating to explicit initialize()."""
+        self.initialize()
 
     def _bootstrap_initial_admin(self) -> None:
+        """
+        Create the first admin account idempotently if no admin exists in users table and credentials are set.
+        SECURITY POLICY:
+        - If ANY admin account exists, do nothing (preserve existing admin users and credentials).
+        - If an account with INITIAL_ADMIN_EMAIL already exists as a non-admin, NEVER silently elevate or overwrite it
+          (avoids privilege escalation and preserves existing users and passwords).
+        - Only create the Admin account if no admin exists AND no user conflict exists for INITIAL_ADMIN_EMAIL.
+        """
         admin_email = os.getenv("INITIAL_ADMIN_EMAIL", "").strip().lower()
         admin_password = os.getenv("INITIAL_ADMIN_PASSWORD", "")
-        if not admin_email or not admin_password:
-            return
         with self._get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS cnt FROM users")
-                if int(cur.fetchone()["cnt"]) > 0:
+                cur.execute("SELECT id FROM users WHERE role = 'admin' LIMIT 1")
+                if cur.fetchone():
+                    return  # Admin already exists; do not overwrite
+
+                if not admin_email or not admin_password:
+                    logger.warning(
+                        "Admin bootstrap skipped: No admin account exists in PostgreSQL database and INITIAL_ADMIN_EMAIL / INITIAL_ADMIN_PASSWORD are not configured."
+                    )
                     return
-                hashed, salt = hash_password(admin_password)
+
+                if len(admin_password) < 8:
+                    logger.warning(
+                        "Admin bootstrap skipped: INITIAL_ADMIN_PASSWORD must be at least 8 characters."
+                    )
+                    return
+
+                cur.execute("SELECT id, role, email FROM users WHERE LOWER(email) = LOWER(%s)", (admin_email,))
+                existing_user = cur.fetchone()
+                if existing_user:
+                    # Security safeguard: Refuse silent privilege elevation of existing non-admin
+                    logger.warning(
+                        "Admin bootstrap skipped: User '%s' already exists with role '%s'. Refusing silent elevation to Admin.",
+                        admin_email,
+                        existing_user["role"],
+                    )
+                    return
+
                 now_iso = datetime.now(timezone.utc).isoformat()
+                user_id = f"usr-{uuid.uuid4().hex[:8]}"
+                hashed, salt = hash_password(admin_password)
                 cur.execute(
                     """
                     INSERT INTO users (
@@ -259,7 +394,7 @@ class PostgresCaseStore:
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, %s)
                     """,
                     (
-                        f"usr-{uuid.uuid4().hex[:8]}",
+                        user_id,
                         admin_email,
                         hashed,
                         salt,
@@ -267,10 +402,19 @@ class PostgresCaseStore:
                         UserRole.ADMIN.value,
                         "Lead Administrator",
                         "Medical Imaging Infrastructure",
-                        "ShoulderTwin",
+                        "ShoulderTwin Core Operations",
                         now_iso,
                         now_iso,
                     ),
+                )
+
+                cur.execute(
+                    """
+                    INSERT INTO audit_logs (
+                        id, user_id, user_email, action, resource_type, resource_id, details_json, ip_address, created_at
+                    ) VALUES (%s, %s, %s, 'INITIAL_ADMIN_BOOTSTRAPPED', 'user', %s, '{}', NULL, %s)
+                    """,
+                    (f"aud-{uuid.uuid4().hex[:10]}", user_id, admin_email, user_id, now_iso),
                 )
 
     def _seed_default_users(self) -> None:
@@ -309,7 +453,7 @@ class PostgresCaseStore:
         with self._get_connection() as conn:
             with conn.cursor() as cur:
                 for acc in default_accounts:
-                    cur.execute("SELECT id FROM users WHERE email = %s", (acc["email"],))
+                    cur.execute("SELECT id FROM users WHERE LOWER(email) = LOWER(%s)", (acc["email"],))
                     if not cur.fetchone():
                         hashed, salt = hash_password(acc["password"])
                         cur.execute(
@@ -321,7 +465,7 @@ class PostgresCaseStore:
                             """,
                             (
                                 f"usr-{uuid.uuid4().hex[:8]}",
-                                acc["email"],
+                                acc["email"].lower(),
                                 hashed,
                                 salt,
                                 acc["fullName"],
@@ -394,10 +538,6 @@ class PostgresCaseStore:
         specialty: Optional[str] = None,
         organization: Optional[str] = None,
     ) -> UserProfile:
-        """
-        Creates a user account with cryptographically hashed password.
-        Supports both direct keyword arguments and UserCreateRequest models.
-        """
         if hasattr(email, "email") and hasattr(email, "password"):
             req = email
             email_val = req.email.strip().lower()
@@ -497,7 +637,13 @@ class PostgresCaseStore:
         with self._get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"UPDATE users SET {', '.join(updates)} WHERE id = %s", tuple(params))
+                if is_active is False:
+                    # Immediate session revocation
+                    cur.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
         return self.get_user_by_id(user_id)
+
+    def update_user_status(self, user_id: str, is_active: bool) -> Optional[UserProfile]:
+        return self.update_user_profile(user_id=user_id, is_active=is_active)
 
     def create_session(
         self,
@@ -583,6 +729,202 @@ class PostgresCaseStore:
                 cur.execute("UPDATE password_resets SET is_used = TRUE WHERE token = %s", (hashed_token,))
                 return user_id
 
+    # ================= Doctor Invitation Management =================
+
+    def create_invitation(
+        self,
+        email: str,
+        full_name: str,
+        role: UserRole = UserRole.DOCTOR,
+        title: Optional[str] = None,
+        specialty: Optional[str] = None,
+        organization: Optional[str] = None,
+        assigned_case_ids: Optional[List[str]] = None,
+        created_by_user_id: Optional[str] = None,
+        expires_in_hours: int = 48,
+    ) -> Dict[str, Any]:
+        token = secrets.token_urlsafe(32)
+        invitation_id = f"inv-{uuid.uuid4().hex[:10]}"
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(hours=expires_in_hours)
+        cases_json = json.dumps(assigned_case_ids or [])
+
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO invitations (
+                        id, token, email, full_name, role, title, specialty,
+                        organization, assigned_case_ids_json, created_by_user_id,
+                        created_at, expires_at, is_used
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, FALSE)
+                    """,
+                    (
+                        invitation_id,
+                        token,
+                        email.strip().lower(),
+                        full_name.strip(),
+                        role.value if hasattr(role, "value") else str(role),
+                        title,
+                        specialty,
+                        organization,
+                        cases_json,
+                        created_by_user_id,
+                        now.isoformat(),
+                        expires.isoformat(),
+                    ),
+                )
+
+        return {
+            "id": invitation_id,
+            "token": token,
+            "email": email.strip().lower(),
+            "fullName": full_name.strip(),
+            "role": role,
+            "title": title,
+            "specialty": specialty,
+            "organization": organization,
+            "assignedCaseIds": assigned_case_ids or [],
+            "createdAt": now.isoformat(),
+            "expiresAt": expires.isoformat(),
+            "isUsed": False,
+            "isExpired": False,
+        }
+
+    def get_invitation_by_token(self, token: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM invitations WHERE token = %s", (token,))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                expires_at = datetime.fromisoformat(row["expires_at"])
+                is_expired = datetime.now(timezone.utc) > expires_at
+                return {
+                    "id": row["id"],
+                    "token": row["token"],
+                    "email": row["email"],
+                    "fullName": row["full_name"],
+                    "role": UserRole(row["role"]),
+                    "title": row.get("title"),
+                    "specialty": row.get("specialty"),
+                    "organization": row.get("organization"),
+                    "assignedCaseIds": _parse_json_list(row["assigned_case_ids_json"]),
+                    "createdAt": row["created_at"],
+                    "expiresAt": row["expires_at"],
+                    "isUsed": bool(row["is_used"]),
+                    "isExpired": is_expired,
+                }
+
+    def list_invitations(self) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT * FROM invitations ORDER BY created_at DESC")
+                rows = cur.fetchall()
+                now = datetime.now(timezone.utc)
+                results = []
+                for r in rows:
+                    expires_at = datetime.fromisoformat(r["expires_at"])
+                    results.append({
+                        "id": r["id"],
+                        "token": r["token"],
+                        "email": r["email"],
+                        "fullName": r["full_name"],
+                        "role": UserRole(r["role"]),
+                        "title": r.get("title"),
+                        "specialty": r.get("specialty"),
+                        "organization": r.get("organization"),
+                        "assignedCaseIds": _parse_json_list(r["assigned_case_ids_json"]),
+                        "createdAt": r["created_at"],
+                        "expiresAt": r["expires_at"],
+                        "isUsed": bool(r["is_used"]),
+                        "isExpired": now > expires_at,
+                    })
+                return results
+
+    def revoke_invitation(self, token: str) -> bool:
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM invitations WHERE token = %s", (token,))
+                return cur.rowcount > 0
+
+    def accept_invitation(self, token: str, password: str) -> Tuple[UserProfile, str, str]:
+        invitation = self.get_invitation_by_token(token)
+        if not invitation:
+            raise ValueError("Invitation token not found.")
+        if invitation["isUsed"]:
+            raise ValueError("This invitation has already been accepted and cannot be reused.")
+        if invitation["isExpired"]:
+            raise ValueError("This invitation has expired. Please contact an administrator for a new invite.")
+
+        existing = self.get_user_by_email(invitation["email"])
+        if existing:
+            raise ValueError(f"An account for '{invitation['email']}' already exists.")
+
+        user = self.create_user(
+            email=invitation["email"],
+            password=password,
+            full_name=invitation["fullName"],
+            role=invitation["role"],
+            title=invitation.get("title"),
+            specialty=invitation.get("specialty"),
+            organization=invitation.get("organization"),
+        )
+
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE invitations SET is_used = TRUE WHERE token = %s", (token,))
+
+        assigned_case_ids = invitation.get("assignedCaseIds", [])
+        if assigned_case_ids:
+            self.assign_cases_to_doctor(user.id, assigned_case_ids)
+
+        session_token, expires_at = self.create_session(user.id)
+        return user, session_token, expires_at
+
+    # ================= Case Assignments =================
+
+    def assign_cases_to_doctor(self, doctor_id: str, case_ids: List[str]) -> bool:
+        doctor = self.get_user_by_id(doctor_id)
+        if not doctor:
+            return False
+
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                for cid in case_ids:
+                    cur.execute("SELECT assigned_doctor_ids_json FROM cases WHERE id = %s", (cid,))
+                    row = cur.fetchone()
+                    if row:
+                        current_ids = _parse_json_list(row["assigned_doctor_ids_json"])
+                        if doctor_id not in current_ids:
+                            current_ids.append(doctor_id)
+                            cur.execute(
+                                "UPDATE cases SET assigned_doctor_ids_json = %s WHERE id = %s",
+                                (json.dumps(current_ids), cid),
+                            )
+            return True
+
+    def unassign_case_from_doctor(self, doctor_id: str, case_id: str) -> bool:
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT assigned_doctor_ids_json FROM cases WHERE id = %s", (case_id,))
+                row = cur.fetchone()
+                if not row:
+                    return False
+                current_ids = _parse_json_list(row["assigned_doctor_ids_json"])
+                if doctor_id in current_ids:
+                    current_ids.remove(doctor_id)
+                    cur.execute(
+                        "UPDATE cases SET assigned_doctor_ids_json = %s WHERE id = %s",
+                        (json.dumps(current_ids), case_id),
+                    )
+                    return True
+                return False
+
+    def get_assigned_cases_for_doctor(self, doctor_id: str) -> List[ResearchCase]:
+        all_cases = self.list_cases(include_archived=True)
+        return [c for c in all_cases if doctor_id in (c.assignedDoctorIds or [])]
+
     # ================= Audit Logging =================
 
     def log_audit(
@@ -644,7 +986,7 @@ class PostgresCaseStore:
                         action=r["action"],
                         resourceType=r["resource_type"],
                         resourceId=r["resource_id"],
-                        details=json.loads(r["details_json"] or "{}"),
+                        details=_parse_json_optional(r["details_json"], {}),
                         ipAddress=r["ip_address"],
                         createdAt=r["created_at"],
                     )
@@ -669,20 +1011,23 @@ class PostgresCaseStore:
             updatedAt=row["updated_at"],
             status=CaseStatus(row["status"]),
             createdByUserId=row.get("created_by_user_id"),
+            assignedDoctorIds=_parse_json_list(row.get("assigned_doctor_ids_json")),
             isArchived=bool(row.get("is_archived", False)),
             demographics=demographics,
-            imaging=json.loads(row["imaging_json"]) if row.get("imaging_json") else None,
-            segmentationJob=json.loads(row.get("segmentation_job_json") or row.get("segmentation_json") or "null") if (row.get("segmentation_job_json") or row.get("segmentation_json")) else None,
-            meshes=json.loads(row["meshes_json"]) if row.get("meshes_json") else [],
-            landmarks=json.loads(row["landmarks_json"]) if row.get("landmarks_json") else [],
-            measurements=json.loads(row["measurements_json"]) if row.get("measurements_json") else None,
-            implantPlan=json.loads(row["implant_plan_json"]) if row.get("implant_plan_json") else None,
-            planningVersions=json.loads(row["planning_versions_json"]) if row.get("planning_versions_json") else [],
-            implantAssets=json.loads(row["implant_assets_json"]) if row.get("implant_assets_json") else [],
-            implantReferencePoints=json.loads(row["implant_reference_points_json"]) if row.get("implant_reference_points_json") else [],
-            planningMeasurements=json.loads(row["planning_measurements_json"]) if row.get("planning_measurements_json") else [],
-            reports=json.loads(row["reports_json"]) if row.get("reports_json") else [],
-            viewerPreferences=json.loads(row["viewer_preferences_json"]) if row.get("viewer_preferences_json") else None,
+            imaging=_parse_json_optional(row.get("imaging_json"), None),
+            segmentationJob=_parse_json_optional(row.get("segmentation_job_json") or row.get("segmentation_json"), None),
+            meshes=_parse_json_list(row.get("meshes_json")),
+            landmarks=_parse_json_list(row.get("landmarks_json")),
+            measurements=_parse_json_optional(row.get("measurements_json"), None),
+            implantPlan=_parse_json_optional(row.get("implant_plan_json"), None),
+            planningVersions=_parse_json_list(row.get("planning_versions_json")),
+            implantAssets=_parse_json_list(row.get("implant_assets_json")),
+            implantReferencePoints=_parse_json_list(row.get("implant_reference_points_json")),
+            planningMeasurements=_parse_json_list(row.get("planning_measurements_json")),
+            registration=_parse_json_optional(row.get("registration_json"), None),
+            boneQualityMetrics=_parse_json_optional(row.get("bone_quality_metrics_json"), None),
+            reports=_parse_json_list(row.get("reports_json")),
+            viewerPreferences=_parse_json_optional(row.get("viewer_preferences_json"), None),
             isDemo=bool(row.get("is_demo", False)),
         )
 
@@ -692,9 +1037,17 @@ class PostgresCaseStore:
         if case.isDemo:
             return True
         if user.role == UserRole.DOCTOR:
-            return bool(case.createdByUserId and case.createdByUserId == user.id)
+            if case.createdByUserId and case.createdByUserId == user.id:
+                return True
+            if user.id in (case.assignedDoctorIds or []):
+                return True
+            return False
         if user.role == UserRole.RESEARCHER:
-            return True
+            if case.createdByUserId and case.createdByUserId == user.id:
+                return True
+            if user.id in (case.assignedDoctorIds or []):
+                return True
+            return False
         return False
 
     def user_can_modify_case(self, user: UserProfile, case: ResearchCase) -> bool:
@@ -703,7 +1056,15 @@ class PostgresCaseStore:
         if user.role == UserRole.DOCTOR:
             if case.createdByUserId and case.createdByUserId == user.id:
                 return True
+            if user.id in (case.assignedDoctorIds or []):
+                return True
             if case.isDemo:
+                return True
+            return False
+        if user.role == UserRole.RESEARCHER:
+            if case.createdByUserId and case.createdByUserId == user.id:
+                return True
+            if user.id in (case.assignedDoctorIds or []):
                 return True
             return False
         return False
@@ -718,7 +1079,7 @@ class PostgresCaseStore:
                 if include_archived:
                     cur.execute("SELECT * FROM cases ORDER BY created_at DESC")
                 else:
-                    cur.execute("SELECT * FROM cases WHERE is_archived = FALSE ORDER BY created_at DESC")
+                    cur.execute("SELECT * FROM cases WHERE COALESCE(is_archived, FALSE) = FALSE ORDER BY created_at DESC")
                 return [self._row_to_case(r) for r in cur.fetchall()]
 
     def get_case(self, case_id: str) -> Optional[ResearchCase]:
@@ -746,16 +1107,18 @@ class PostgresCaseStore:
                         imaging_json, segmentation_job_json, meshes_json,
                         landmarks_json, measurements_json, planning_measurements_json,
                         implant_plan_json, planning_versions_json, implant_assets_json,
-                        implant_reference_points_json, reports_json, viewer_preferences_json,
-                        created_by_user_id, is_archived
+                        implant_reference_points_json, registration_json, bone_quality_metrics_json,
+                        reports_json, viewer_preferences_json,
+                        created_by_user_id, assigned_doctor_ids_json, is_archived
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s,
                         %s, %s, %s,
                         NULL, NULL, '[]',
                         '[]', NULL, '[]',
                         NULL, '[]', '[]',
-                        '[]', '[]', NULL,
-                        %s, FALSE
+                        '[]', NULL, NULL,
+                        '[]', NULL,
+                        %s, '[]', FALSE
                     )
                     """,
                     (
@@ -786,45 +1149,55 @@ class PostgresCaseStore:
         demographics = updates.get("demographics", existing.demographics)
         if isinstance(demographics, dict):
             demographics = PatientDemographics(**demographics)
-        demographics_dict = demographics.model_dump() if hasattr(demographics, "model_dump") else dict(demographics)
-        demographics_json = json.dumps(demographics_dict)
+        demographics_json = json.dumps(_dump_model(demographics))
         affected_side_val = demographics.affectedSide.value if hasattr(demographics.affectedSide, "value") else str(demographics.affectedSide)
 
-        imaging = updates.get("imaging", existing.imaging)
-        imaging_json = json.dumps(imaging) if imaging is not None else None
+        imaging = updates.get("imaging", getattr(existing, "imaging", None))
+        imaging_json = _dump_json_value(imaging, None)
 
-        segmentation_job = updates.get("segmentationJob", existing.segmentationJob)
-        segmentation_job_json = json.dumps(segmentation_job) if segmentation_job is not None else None
+        segmentation_job = updates.get("segmentationJob", getattr(existing, "segmentationJob", None))
+        segmentation_job_json = _dump_json_value(segmentation_job, None)
 
-        meshes = updates.get("meshes", existing.meshes)
-        meshes_json = json.dumps(meshes if isinstance(meshes, list) and (not meshes or isinstance(meshes[0], dict)) else [m.model_dump() if hasattr(m, "model_dump") else dict(m) for m in meshes]) if meshes is not None else "[]"
+        meshes = updates.get("meshes", getattr(existing, "meshes", []))
+        meshes_json = _dump_json_value(meshes, "[]")
 
-        landmarks = updates.get("landmarks", existing.landmarks)
-        landmarks_json = json.dumps(landmarks if isinstance(landmarks, list) and (not landmarks or isinstance(landmarks[0], dict)) else [l.model_dump() if hasattr(l, "model_dump") else dict(l) for l in landmarks]) if landmarks is not None else "[]"
+        landmarks = updates.get("landmarks", getattr(existing, "landmarks", []))
+        landmarks_json = _dump_json_value(landmarks, "[]")
 
-        measurements = updates.get("measurements", existing.measurements)
-        measurements_json = json.dumps(measurements if isinstance(measurements, dict) else (measurements.model_dump() if hasattr(measurements, "model_dump") else dict(measurements))) if measurements is not None else None
+        measurements = updates.get("measurements", getattr(existing, "measurements", None))
+        measurements_json = _dump_json_value(measurements, None)
 
-        implant_plan = updates.get("implantPlan", existing.implantPlan)
-        implant_plan_json = json.dumps(implant_plan if isinstance(implant_plan, dict) else (implant_plan.model_dump() if hasattr(implant_plan, "model_dump") else dict(implant_plan))) if implant_plan is not None else None
+        implant_plan = updates.get("implantPlan", getattr(existing, "implantPlan", None))
+        implant_plan_json = _dump_json_value(implant_plan, None)
 
-        planning_versions = updates.get("planningVersions", existing.planningVersions)
-        planning_versions_json = json.dumps(planning_versions) if planning_versions is not None else "[]"
+        planning_versions = updates.get("planningVersions", getattr(existing, "planningVersions", []))
+        planning_versions_json = _dump_json_value(planning_versions, "[]")
 
-        implant_assets = updates.get("implantAssets", existing.implantAssets)
-        implant_assets_json = json.dumps(implant_assets) if implant_assets is not None else "[]"
+        implant_assets = updates.get("implantAssets", getattr(existing, "implantAssets", []))
+        implant_assets_json = _dump_json_value(implant_assets, "[]")
 
-        implant_reference_points = updates.get("implantReferencePoints", existing.implantReferencePoints)
-        implant_reference_points_json = json.dumps(implant_reference_points) if implant_reference_points is not None else "[]"
+        implant_reference_points = updates.get("implantReferencePoints", getattr(existing, "implantReferencePoints", []))
+        implant_reference_points_json = _dump_json_value(implant_reference_points, "[]")
 
-        planning_measurements = updates.get("planningMeasurements", existing.planningMeasurements)
-        planning_measurements_json = json.dumps(planning_measurements) if planning_measurements is not None else "[]"
+        planning_measurements = updates.get("planningMeasurements", getattr(existing, "planningMeasurements", []))
+        planning_measurements_json = _dump_json_value(planning_measurements, "[]")
 
-        reports = updates.get("reports", existing.reports)
-        reports_json = json.dumps(reports) if reports is not None else "[]"
+        registration = updates.get("registration", getattr(existing, "registration", None))
+        registration_json = _dump_json_value(registration, None)
 
-        viewer_preferences = updates.get("viewerPreferences", existing.viewerPreferences)
-        viewer_preferences_json = json.dumps(viewer_preferences if isinstance(viewer_preferences, dict) else (viewer_preferences.model_dump() if hasattr(viewer_preferences, "model_dump") else dict(viewer_preferences))) if viewer_preferences is not None else None
+        bone_quality_metrics = updates.get("boneQualityMetrics", getattr(existing, "boneQualityMetrics", None))
+        bone_quality_metrics_json = _dump_json_value(bone_quality_metrics, None)
+
+        reports = updates.get("reports", getattr(existing, "reports", []))
+        reports_json = _dump_json_value(reports, "[]")
+
+        viewer_preferences = updates.get("viewerPreferences", getattr(existing, "viewerPreferences", None))
+        viewer_preferences_json = _dump_json_value(viewer_preferences, None)
+
+        assigned_doctor_ids = updates.get("assignedDoctorIds", getattr(existing, "assignedDoctorIds", []))
+        assigned_doctor_ids_json = _dump_json_value(assigned_doctor_ids, "[]")
+
+        is_archived = bool(updates.get("isArchived", getattr(existing, "isArchived", False)))
 
         with self._get_connection() as conn:
             with conn.cursor() as cur:
@@ -847,8 +1220,12 @@ class PostgresCaseStore:
                         implant_assets_json = %s,
                         implant_reference_points_json = %s,
                         planning_measurements_json = %s,
+                        registration_json = %s,
+                        bone_quality_metrics_json = %s,
                         reports_json = %s,
-                        viewer_preferences_json = %s
+                        viewer_preferences_json = %s,
+                        assigned_doctor_ids_json = %s,
+                        is_archived = %s
                     WHERE id = %s
                     """,
                     (
@@ -868,17 +1245,29 @@ class PostgresCaseStore:
                         implant_assets_json,
                         implant_reference_points_json,
                         planning_measurements_json,
+                        registration_json,
+                        bone_quality_metrics_json,
                         reports_json,
                         viewer_preferences_json,
+                        assigned_doctor_ids_json,
+                        is_archived,
                         case_id,
                     ),
                 )
         return self.get_case(case_id)
 
     def archive_case(self, case_id: str) -> bool:
+        now_iso = datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
             with conn.cursor() as cur:
-                cur.execute("UPDATE cases SET is_archived = TRUE WHERE id = %s", (case_id,))
+                cur.execute("UPDATE cases SET is_archived = TRUE, updated_at = %s WHERE id = %s", (now_iso, case_id))
+                return cur.rowcount > 0
+
+    def unarchive_case(self, case_id: str) -> bool:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("UPDATE cases SET is_archived = FALSE, updated_at = %s WHERE id = %s", (now_iso, case_id))
                 return cur.rowcount > 0
 
     def delete_case(self, case_id: str) -> bool:
@@ -972,9 +1361,9 @@ class PostgresCaseStore:
             "userId": row["user_id"],
             "userEmail": row["user_email"],
             "segmentationVersion": row["segmentation_version"],
-            "landmarks": json.loads(row["landmark_state_json"] or "[]"),
-            "implantPlan": json.loads(row["implant_state_json"] or "{}"),
-            "measurements": json.loads(row["measurement_state_json"] or "[]"),
-            "modelRefs": json.loads(row["model_refs_json"] or "[]"),
+            "landmarks": _parse_json_list(row["landmark_state_json"]),
+            "implantPlan": _parse_json_optional(row["implant_state_json"], {}),
+            "measurements": _parse_json_list(row["measurement_state_json"]),
+            "modelRefs": _parse_json_list(row["model_refs_json"]),
             "changeDescription": row["change_description"],
         }

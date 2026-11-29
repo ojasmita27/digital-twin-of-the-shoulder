@@ -8,47 +8,34 @@ from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
 from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage
 
 from backend.app.main import app
+from backend.app.config import settings
 from backend.app.storage.sqlite import SqliteCaseStore
 import backend.app.storage as storage_module
-import backend.app.dependencies as deps_module
-import backend.app.routers.cases as cases_router
-import backend.app.routers.imaging as imaging_router
-import backend.app.routers.auth as auth_router
 from backend.app.services.dicom_service import patient_to_voxel, voxel_to_patient
 
 client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
-def isolated_test_database():
+def isolated_test_database(monkeypatch, tmp_path):
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
         temp_db_path = tf.name
 
     test_store = SqliteCaseStore(db_path=temp_db_path)
-    orig_storage_store = storage_module.case_store
-    orig_cases_store = cases_router.case_store
-    orig_imaging_store = imaging_router.case_store
-    orig_deps_store = deps_module.case_store
-    orig_auth_store = auth_router.case_store
-
-    storage_module.case_store = test_store
-    cases_router.case_store = test_store
-    imaging_router.case_store = test_store
-    deps_module.case_store = test_store
-    auth_router.case_store = test_store
+    test_store.initialize()
+    prev_store = storage_module.set_case_store(test_store)
+    monkeypatch.setattr(settings, "DATA_DIR", str(tmp_path))
 
     yield test_store
 
-    storage_module.case_store = orig_storage_store
-    cases_router.case_store = orig_cases_store
-    imaging_router.case_store = orig_imaging_store
-    deps_module.case_store = orig_deps_store
-    auth_router.case_store = orig_auth_store
-    if os.path.exists(temp_db_path):
-        try:
-            os.remove(temp_db_path)
-        except OSError:
-            pass
+    storage_module.set_case_store(prev_store)
+    test_store.close()
+    for path in (temp_db_path, f"{temp_db_path}.migration.lock"):
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 @pytest.fixture

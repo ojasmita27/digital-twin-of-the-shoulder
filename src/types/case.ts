@@ -161,6 +161,8 @@ export interface ImplantPlanningConfig {
   implantTransform?: {
     translation: [number, number, number];
     rotationDeg: [number, number, number];
+    eulerOrder?: 'XYZ';
+    rotationMatrix?: number[][];
     coordinateUnit: 'unknown' | 'mm' | 'cm' | 'in';
     unitVerified: boolean;
   };
@@ -361,4 +363,5 @@ export interface ResearchCase {
   reports: ClinicalReport[];
   viewerPreferences?: ViewerPreferences;
   createdByUserId?: string;
+  assignedDoctorIds?: string[];
 }

@@ -1,20 +1,20 @@
+import os
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from .config import settings, validate_startup_configuration
 from .routers import health, cases, imaging, auth, models, research, registration
-from .storage import case_store
+from .storage import close_storage, init_storage
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     validate_startup_configuration()
-    case_store._init_db()
+    init_storage()
     try:
         yield
     finally:
-        if hasattr(case_store, "close"):
-            case_store.close()
+        close_storage()
 
 
 app = FastAPI(
@@ -26,11 +26,12 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS configuration
+# CORS configuration: allows explicit configured origins, preview domains, and popular frontend hosting domains
+_default_origin_regex = r"^https://([a-zA-Z0-9-]+\.)*(run\.app|onrender\.com|vercel\.app|netlify\.app)$"
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_origin_regex=r"^https://([a-zA-Z0-9-]+\.)*(run\.app|onrender\.com)$",
+    allow_origin_regex=os.getenv("CORS_ORIGIN_REGEX", _default_origin_regex),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "X-API-Key"],
@@ -53,13 +54,15 @@ def root_health():
 
 @app.get("/")
 def root():
+    is_postgres = bool(settings.DATABASE_URL and settings.DATABASE_URL.strip())
     return {
         "service": settings.SERVICE_NAME,
         "version": settings.VERSION,
-        "storage": "sqlite3",
-        "database": settings.DATABASE_PATH,
+        "storage": "postgresql" if is_postgres else "sqlite3",
+        "database": "postgresql (active)" if is_postgres else settings.DATABASE_PATH,
         "docs": "/docs",
         "health": "/api/health",
         "cases": "/api/cases",
         "imagingUpload": "/api/cases/{case_id}/imaging/upload",
     }
+

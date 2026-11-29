@@ -21,10 +21,6 @@ from backend.app.config import settings, validate_startup_configuration
 from backend.app.models.user import UserRole
 from backend.app.storage.sqlite import SqliteCaseStore
 import backend.app.storage as storage_module
-import backend.app.dependencies as deps_module
-import backend.app.routers.cases as cases_router
-import backend.app.routers.imaging as imaging_router
-import backend.app.routers.auth as auth_router
 from backend.tests.test_dicom import create_synthetic_dicom_bytes
 
 client = TestClient(app)
@@ -32,35 +28,24 @@ client = TestClient(app)
 
 @pytest.fixture
 def test_db():
-    """Create isolated test database and bind all components to it."""
+    """Create isolated test database and bind active storage accessor."""
     with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
         temp_db_path = tf.name
 
     test_store = SqliteCaseStore(db_path=temp_db_path)
-    orig_storage = storage_module.case_store
-    orig_cases = cases_router.case_store
-    orig_imaging = imaging_router.case_store
-    orig_deps = deps_module.case_store
-    orig_auth = auth_router.case_store
-
-    storage_module.case_store = test_store
-    cases_router.case_store = test_store
-    imaging_router.case_store = test_store
-    deps_module.case_store = test_store
-    auth_router.case_store = test_store
+    test_store.initialize()
+    prev_store = storage_module.set_case_store(test_store)
 
     yield test_store
 
-    storage_module.case_store = orig_storage
-    cases_router.case_store = orig_cases
-    imaging_router.case_store = orig_imaging
-    deps_module.case_store = orig_deps
-    auth_router.case_store = orig_auth
-    if os.path.exists(temp_db_path):
-        try:
-            os.remove(temp_db_path)
-        except OSError:
-            pass
+    storage_module.set_case_store(prev_store)
+    test_store.close()
+    for path in (temp_db_path, f"{temp_db_path}.migration.lock"):
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 @pytest.fixture
@@ -402,11 +387,17 @@ def test_dev_seeding_disabled_in_production(monkeypatch):
     monkeypatch.setattr(settings, "ALLOW_DEV_SEEDING", False)
 
     prod_store = SqliteCaseStore(db_path=prod_db_path)
+    prod_store.initialize()
     # Database initialized, but users should be 0
     assert len(prod_store.list_users()) == 0
 
-    if os.path.exists(prod_db_path):
-        os.remove(prod_db_path)
+    prod_store.close()
+    for path in (prod_db_path, f"{prod_db_path}.migration.lock"):
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def test_production_startup_rejects_dev_seeding(monkeypatch):

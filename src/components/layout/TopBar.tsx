@@ -52,9 +52,24 @@ export const TopBar: React.FC<TopBarProps> = ({
   const [showSearchDropdown, setShowSearchDropdown] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authModalView, setAuthModalView] = useState<AuthModalView>('login');
+  const [invitationToken, setInvitationToken] = useState<string>('');
 
   const profileRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const inviteToken = params.get('invitation') || params.get('invite');
+      if (inviteToken) {
+        setInvitationToken(inviteToken);
+        setAuthModalView('accept_invitation');
+        setAuthModalOpen(true);
+      }
+    } catch {
+      // Ignore URL parsing errors
+    }
+  }, []);
 
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
@@ -278,16 +293,28 @@ export const TopBar: React.FC<TopBarProps> = ({
                     </button>
 
                     {user.role === 'admin' && (
-                      <button
-                        onClick={() => {
-                          setShowProfileMenu(false);
-                          onRouteChange('settings');
-                        }}
-                        className="w-full px-4 py-2 text-left text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
-                      >
-                        <Settings className="w-4 h-4 text-slate-400" />
-                        <span>System Administration</span>
-                      </button>
+                      <>
+                        <button
+                          onClick={() => {
+                            setShowProfileMenu(false);
+                            onRouteChange('admin');
+                          }}
+                          className="w-full px-4 py-2 text-left text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                        >
+                          <ShieldCheck className="w-4 h-4 text-teal-600 dark:text-teal-400" />
+                          <span>User &amp; Access Control</span>
+                        </button>
+                        <button
+                          onClick={() => {
+                            setShowProfileMenu(false);
+                            onRouteChange('settings');
+                          }}
+                          className="w-full px-4 py-2 text-left text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center gap-2 cursor-pointer"
+                        >
+                          <Settings className="w-4 h-4 text-slate-400" />
+                          <span>Developer &amp; Admin Settings</span>
+                        </button>
+                      </>
                     )}
                   </div>
 
@@ -328,6 +355,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         isOpen={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         initialView={authModalView}
+        invitationToken={invitationToken}
       />
     </>
   );

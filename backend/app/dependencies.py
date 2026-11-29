@@ -5,7 +5,7 @@ FastAPI Security and Role-Based Access Control Dependencies.
 from typing import List, Optional
 from fastapi import Header, HTTPException, status, Request
 from .models.user import UserProfile, UserRole
-from .storage import case_store
+from .storage import get_case_store
 
 
 def get_token_from_header(authorization: Optional[str] = Header(None)) -> Optional[str]:
@@ -23,7 +23,7 @@ def get_current_user_optional(authorization: Optional[str] = Header(None)) -> Op
     token = get_token_from_header(authorization)
     if not token:
         return None
-    return case_store.get_user_by_session_token(token)
+    return get_case_store().get_user_by_session_token(token)
 
 
 def get_current_user(authorization: Optional[str] = Header(None)) -> UserProfile:
@@ -35,7 +35,7 @@ def get_current_user(authorization: Optional[str] = Header(None)) -> UserProfile
             detail="Authentication required. Please provide a valid Bearer token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    user = case_store.get_user_by_session_token(token)
+    user = get_case_store().get_user_by_session_token(token)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

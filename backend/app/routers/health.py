@@ -2,7 +2,6 @@ from datetime import datetime, timezone
 from fastapi import APIRouter
 from ..models.case import BackendHealthResponse
 from ..config import settings
-from ..storage.memory import case_store
 
 router = APIRouter(prefix="/api", tags=["health"])
 

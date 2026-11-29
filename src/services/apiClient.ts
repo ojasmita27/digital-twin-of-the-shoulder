@@ -11,6 +11,17 @@ import {
   ResearchAnalytics,
 } from '../types/api';
 import { AnatomicalLandmark, ImplantAsset, ImplantReferencePoint, ImplantSpatialAnalysis, MeshArtifact, PlanningMeasurement, PlanningVersion, ResearchCase, SavedMeasurement } from '../types/case';
+import {
+  UserProfile,
+  AuditLogRecord,
+  InvitationCreateRequest,
+  InvitationResponse,
+  AcceptInvitationRequest,
+  VerifyInvitationResponse,
+  UpdateUserRequest,
+  UpdateUserStatusRequest,
+  LoginResponse,
+} from '../types/auth';
 
 export const LOCAL_FASTAPI_BACKEND = 'http://127.0.0.1:8001';
 export const PRODUCTION_RENDER_BACKEND = 'https://digital-twin-of-the-shoulder.onrender.com';
@@ -39,6 +50,21 @@ export function isHostedPreview(): boolean {
   if (typeof window === 'undefined') return false;
   const host = window.location.hostname;
   return host !== 'localhost' && host !== '127.0.0.1' && host !== '[::1]';
+}
+
+export function isProductionBackendUrl(url?: string): boolean {
+  const normalized = (url || '').trim().toLowerCase();
+  if (!normalized) return false;
+  if (
+    normalized.startsWith('http://localhost') ||
+    normalized.startsWith('https://localhost') ||
+    normalized.startsWith('http://127.0.0.1') ||
+    normalized.startsWith('https://127.0.0.1') ||
+    normalized.startsWith('/')
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function getBackendConfig(): BackendConfig {
@@ -134,6 +160,12 @@ export class ApiClient {
     this.checkHealth();
   }
 
+  public setAuthToken(token: string) {
+    if (this.config.apiKey === token) return;
+    this.config = { ...this.config, apiKey: token };
+    saveBackendConfig(this.config);
+  }
+
   public getConfig(): BackendConfig {
     return { ...this.config };
   }
@@ -171,8 +203,21 @@ export class ApiClient {
       }
 
       if (!response.ok) {
+        let detailText = '';
+        try {
+          const errJson = await response.json();
+          if (errJson && typeof errJson.detail === 'string') {
+            detailText = errJson.detail;
+          } else if (errJson && errJson.detail) {
+            detailText = JSON.stringify(errJson.detail);
+          }
+        } catch {
+          // non-JSON error body
+        }
         const errorDetail = !this.config.baseUrl
           ? `Backend unreachable (HTTP ${response.status}). In hosted previews, deploy the FastAPI backend and set its URL in Settings.`
+          : detailText
+          ? `HTTP ${response.status}: ${detailText}`
           : `HTTP ${response.status}: ${response.statusText}`;
         return {
           data: null,
@@ -353,6 +398,7 @@ export class ApiClient {
           headers: this.config.apiKey ? { Authorization: 'Bearer ' + this.config.apiKey } : {},
         });
         const json = await response.json().catch(() => ({}));
+        if (response.status === 401) this.unauthorizedHandler?.();
         if (!response.ok) return { data: null, error: `HTTP ${response.status}: ${json.detail || response.statusText}`, status: response.status, durationMs: 0 };
         return { data: json as { implant: ImplantAsset }, error: null, status: response.status, durationMs: 0 };
       } catch (error) {
@@ -758,6 +804,78 @@ export class ApiClient {
 
   public async downloadPdfReport(caseId: string): Promise<ApiCallResult<ArrayBuffer>> {
     return this.downloadBinary(`/api/cases/${encodeURIComponent(caseId)}/report/pdf`);
+  }
+
+  // --- User Management & RBAC ---
+  public async listUsers(): Promise<ApiCallResult<UserProfile[]>> {
+    return this.request<UserProfile[]>('/api/auth/users', { method: 'GET' });
+  }
+
+  public async updateUser(userId: string, updates: UpdateUserRequest): Promise<ApiCallResult<UserProfile>> {
+    return this.request<UserProfile>(`/api/auth/users/${encodeURIComponent(userId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(updates),
+    });
+  }
+
+  public async updateUserStatus(userId: string, statusPayload: UpdateUserStatusRequest): Promise<ApiCallResult<UserProfile>> {
+    return this.request<UserProfile>(`/api/auth/users/${encodeURIComponent(userId)}/status`, {
+      method: 'POST',
+      body: JSON.stringify(statusPayload),
+    });
+  }
+
+  public async assignCasesToDoctor(userId: string, caseIds: string[]): Promise<ApiCallResult<ResearchCase[]>> {
+    return this.request<ResearchCase[]>(`/api/auth/users/${encodeURIComponent(userId)}/cases`, {
+      method: 'POST',
+      body: JSON.stringify({ caseIds }),
+    });
+  }
+
+  public async getDoctorCases(userId: string): Promise<ApiCallResult<ResearchCase[]>> {
+    return this.request<ResearchCase[]>(`/api/auth/users/${encodeURIComponent(userId)}/cases`, {
+      method: 'GET',
+    });
+  }
+
+  // --- Doctor Invitations ---
+  public async createInvitation(payload: InvitationCreateRequest): Promise<ApiCallResult<InvitationResponse>> {
+    return this.request<InvitationResponse>('/api/auth/invitations', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  public async listInvitations(): Promise<ApiCallResult<InvitationResponse[]>> {
+    return this.request<InvitationResponse[]>('/api/auth/invitations', {
+      method: 'GET',
+    });
+  }
+
+  public async revokeInvitation(token: string): Promise<ApiCallResult<{ success: boolean }>> {
+    return this.request<{ success: boolean }>(`/api/auth/invitations/${encodeURIComponent(token)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public async verifyInvitation(token: string): Promise<ApiCallResult<VerifyInvitationResponse>> {
+    return this.request<VerifyInvitationResponse>(`/api/auth/invitations/verify?token=${encodeURIComponent(token)}`, {
+      method: 'GET',
+    });
+  }
+
+  public async acceptInvitation(payload: AcceptInvitationRequest): Promise<ApiCallResult<LoginResponse>> {
+    return this.request<LoginResponse>('/api/auth/invitations/accept', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  // --- Security Audit Logs ---
+  public async getAuditLogs(limit: number = 100): Promise<ApiCallResult<AuditLogRecord[]>> {
+    return this.request<AuditLogRecord[]>(`/api/auth/audit-logs?limit=${limit}`, {
+      method: 'GET',
+    });
   }
 }
 

@@ -43,11 +43,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const stored = localStorage.getItem(AUTH_STORAGE_KEY);
       if (stored) {
         const parsed = JSON.parse(stored);
-        return typeof parsed.token === 'string' && parsed.token ? parsed.token : null;
+        if (typeof parsed.token === 'string' && parsed.token) {
+          apiClient.setAuthToken(parsed.token);
+          return parsed.token;
+        }
       }
     } catch {
       localStorage.removeItem(AUTH_STORAGE_KEY);
     }
+    apiClient.setAuthToken('');
     return null;
   });
 
@@ -58,19 +62,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(null);
       setToken(null);
       localStorage.removeItem(AUTH_STORAGE_KEY);
-      apiClient.updateConfig({ apiKey: '' });
+      apiClient.setAuthToken('');
     });
 
     return () => apiClient.setUnauthorizedHandler(null);
   }, []);
 
-  // Sync token to apiClient headers
+  // Sync token to apiClient headers without triggering health-check churn
   useEffect(() => {
-    if (token) {
-      apiClient.updateConfig({ apiKey: token });
-    } else {
-      apiClient.updateConfig({ apiKey: '' });
-    }
+    apiClient.setAuthToken(token || '');
   }, [token]);
 
   const login = async (email: string, password: string): Promise<{ success: boolean; error?: string }> => {
@@ -96,7 +96,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(data.user);
       setToken(data.token);
       localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify({ token: data.token, user: data.user }));
-      apiClient.updateConfig({ apiKey: data.token });
+      apiClient.setAuthToken(data.token);
       setIsLoading(false);
       return { success: true };
     } catch (err) {
@@ -124,7 +124,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setUser(null);
       setToken(null);
       localStorage.removeItem(AUTH_STORAGE_KEY);
-      apiClient.updateConfig({ apiKey: '' });
+      apiClient.setAuthToken('');
     }
   };
 
@@ -213,7 +213,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(null);
         setToken(null);
         localStorage.removeItem(AUTH_STORAGE_KEY);
-        apiClient.updateConfig({ apiKey: '' });
+        apiClient.setAuthToken('');
       }
     } catch {
       // Network unreachable, preserve offline state

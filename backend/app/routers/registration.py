@@ -6,7 +6,7 @@ from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
 from ..services.registration import RegistrationError, calculate_rigid_registration
-from ..storage import case_store
+from ..storage import get_case_store
 from .models import _case_for_user, _model_for_case, _validate_point
 
 router = APIRouter(prefix="/api", tags=["registration"])
@@ -74,7 +74,7 @@ async def create_registration(
         "createdAt": datetime.now(timezone.utc).isoformat(),
         "status": "valid",
     }
-    if not case_store.update_case(case_id, {"registration": registration}):
+    if not get_case_store().update_case(case_id, {"registration": registration}):
         raise HTTPException(status_code=500, detail="The registration could not be saved.")
     return registration
 
@@ -91,5 +91,5 @@ async def invalidate_registration(case_id: str, authorization: Optional[str] = H
     if case.registration is None:
         return
     invalidated = {**case.registration, "status": "invalidated", "invalidatedAt": datetime.now(timezone.utc).isoformat()}
-    if not case_store.update_case(case_id, {"registration": invalidated}):
+    if not get_case_store().update_case(case_id, {"registration": invalidated}):
         raise HTTPException(status_code=500, detail="The registration could not be invalidated.")

@@ -9,9 +9,6 @@ from fastapi.testclient import TestClient
 from backend.app.main import app
 from backend.app.storage.sqlite import SqliteCaseStore
 import backend.app.storage as storage_module
-import backend.app.dependencies as deps_module
-import backend.app.routers.auth as auth_router
-import backend.app.routers.cases as cases_router
 from backend.app.services.auth_service import hash_password, verify_password
 
 
@@ -21,27 +18,19 @@ def client():
         temp_db_path = tf.name
 
     test_store = SqliteCaseStore(db_path=temp_db_path)
-    orig_storage = storage_module.case_store
-    orig_deps = deps_module.case_store
-    orig_auth = auth_router.case_store
-    orig_cases = cases_router.case_store
-
-    storage_module.case_store = test_store
-    deps_module.case_store = test_store
-    auth_router.case_store = test_store
-    cases_router.case_store = test_store
+    test_store.initialize()
+    prev_store = storage_module.set_case_store(test_store)
 
     yield TestClient(app)
 
-    storage_module.case_store = orig_storage
-    deps_module.case_store = orig_deps
-    auth_router.case_store = orig_auth
-    cases_router.case_store = orig_cases
-    if os.path.exists(temp_db_path):
-        try:
-            os.remove(temp_db_path)
-        except OSError:
-            pass
+    storage_module.set_case_store(prev_store)
+    test_store.close()
+    for path in (temp_db_path, f"{temp_db_path}.migration.lock"):
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 
@@ -150,9 +139,9 @@ def test_forgot_and_reset_password_flow(client):
     assert "message" in forgot_res.json()
 
     # 2. In secure backend flow, raw token is generated and hashed in DB
-    user_record = storage_module.case_store.get_user_by_email("doctor@shouldertwin.org")
+    user_record = storage_module.get_case_store().get_user_by_email("doctor@shouldertwin.org")
     assert user_record is not None
-    raw_token = storage_module.case_store.create_password_reset(user_record["id"])
+    raw_token = storage_module.get_case_store().create_password_reset(user_record["id"])
 
 
     # 3. Reset password using valid raw token

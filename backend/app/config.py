@@ -1,5 +1,8 @@
+import logging
 import os
 from typing import List
+
+logger = logging.getLogger(__name__)
 
 
 class Settings:
@@ -49,7 +52,7 @@ settings = Settings()
 
 
 def validate_startup_configuration() -> None:
-    """Fail closed when production is accidentally configured with dev seeding."""
+    """Fail closed when production is accidentally configured with dev seeding, and warn on incomplete prod setup."""
     if settings.ENVIRONMENT == "production" and settings.ALLOW_DEV_SEEDING:
         raise RuntimeError(
             "Production startup blocked: ALLOW_DEV_SEEDING must be false."
@@ -58,3 +61,14 @@ def validate_startup_configuration() -> None:
         raise RuntimeError(
             "Production startup blocked: REQUIRE_PRODUCTION_CONFIG must remain true."
         )
+    if settings.ENVIRONMENT == "production":
+        if not os.getenv("INITIAL_ADMIN_EMAIL", "").strip() or not os.getenv("INITIAL_ADMIN_PASSWORD", ""):
+            logger.warning(
+                "Production startup notice: INITIAL_ADMIN_EMAIL or INITIAL_ADMIN_PASSWORD is not configured. "
+                "First-time admin bootstrap will be skipped if no admin exists yet."
+            )
+        if not (settings.DATABASE_URL and settings.DATABASE_URL.strip()):
+            logger.warning(
+                "Production startup notice: DATABASE_URL is not set; using SQLite at '%s'.",
+                settings.DATABASE_PATH,
+            )

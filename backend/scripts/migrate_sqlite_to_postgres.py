@@ -35,7 +35,7 @@ def migrate(sqlite_path: str, postgres_dsn: str, apply: bool = False) -> None:
     scur.execute("SELECT name FROM sqlite_master WHERE type='table'")
     sqlite_tables = {row["name"] for row in scur.fetchall()}
 
-    target_tables = ["users", "cases", "sessions", "password_resets", "audit_logs", "digital_twin_versions"]
+    target_tables = ["users", "cases", "sessions", "password_resets", "invitations", "audit_logs", "digital_twin_versions"]
     counts: dict[str, str | int] = {}
     for tbl in target_tables:
         if tbl in sqlite_tables:
@@ -60,7 +60,7 @@ def migrate(sqlite_path: str, postgres_dsn: str, apply: bool = False) -> None:
     from backend.app.storage.postgres import PostgresCaseStore
 
     pg = PostgresCaseStore(postgres_dsn)
-    pg._init_db()
+    pg.initialize()
 
     with pg._get_connection() as pconn:
         with pconn.cursor() as pcur:
@@ -119,10 +119,18 @@ def migrate(sqlite_path: str, postgres_dsn: str, apply: bool = False) -> None:
                     planning_v = r["planning_versions_json"] if "planning_versions_json" in case_cols else "[]"
                     implant_a = r["implant_assets_json"] if "implant_assets_json" in case_cols else "[]"
                     implant_ref = r["implant_reference_points_json"] if "implant_reference_points_json" in case_cols else "[]"
+                    reg_json = r["registration_json"] if "registration_json" in case_cols else None
+                    bq_json = r["bone_quality_metrics_json"] if "bone_quality_metrics_json" in case_cols else None
                     viewer_pref = r["viewer_preferences_json"] if "viewer_preferences_json" in case_cols else None
                     created_by = r["created_by_user_id"] if "created_by_user_id" in case_cols else None
                     is_archived = bool(r["is_archived"]) if "is_archived" in case_cols else False
                     is_demo = bool(r["is_demo"]) if "is_demo" in case_cols else False
+
+                    assigned_docs = (
+                        r["assigned_doctor_ids_json"]
+                        if "assigned_doctor_ids_json" in case_cols and r["assigned_doctor_ids_json"]
+                        else "[]"
+                    )
 
                     pcur.execute(
                         """
@@ -132,8 +140,9 @@ def migrate(sqlite_path: str, postgres_dsn: str, apply: bool = False) -> None:
                             imaging_json, segmentation_job_json, meshes_json,
                             landmarks_json, measurements_json, planning_measurements_json,
                             implant_plan_json, planning_versions_json, implant_assets_json,
-                            implant_reference_points_json, reports_json, viewer_preferences_json,
-                            created_by_user_id, is_archived
+                            implant_reference_points_json, registration_json, bone_quality_metrics_json,
+                            reports_json, viewer_preferences_json,
+                            created_by_user_id, assigned_doctor_ids_json, is_archived
                         ) VALUES (
                             %s, %s, %s, %s, %s, %s,
                             %s, %s, %s,
@@ -141,7 +150,8 @@ def migrate(sqlite_path: str, postgres_dsn: str, apply: bool = False) -> None:
                             %s, %s, %s,
                             %s, %s, %s,
                             %s, %s, %s,
-                            %s, %s
+                            %s, %s,
+                            %s, %s, %s
                         )
                         ON CONFLICT (id) DO NOTHING
                         """,
@@ -165,9 +175,12 @@ def migrate(sqlite_path: str, postgres_dsn: str, apply: bool = False) -> None:
                             planning_v,
                             implant_a,
                             implant_ref,
+                            reg_json,
+                            bq_json,
                             r["reports_json"] if "reports_json" in case_cols else "[]",
                             viewer_pref,
                             created_by,
+                            assigned_docs,
                             is_archived,
                         ),
                     )
@@ -208,7 +221,40 @@ def migrate(sqlite_path: str, postgres_dsn: str, apply: bool = False) -> None:
                     migrated_resets += 1
                 print(f"Processed {migrated_resets} password reset records.")
 
-            # --- 2e. Audit Logs (if present) ---
+            # --- 2e. Invitations (if present) ---
+            if "invitations" in sqlite_tables:
+                scur.execute("SELECT * FROM invitations")
+                migrated_invites = 0
+                for r in scur.fetchall():
+                    pcur.execute(
+                        """
+                        INSERT INTO invitations (
+                            id, token, email, full_name, role, title, specialty,
+                            organization, assigned_case_ids_json, created_by_user_id,
+                            created_at, expires_at, is_used
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        (
+                            r["id"],
+                            r["token"],
+                            r["email"],
+                            r["full_name"],
+                            r["role"],
+                            r["title"],
+                            r["specialty"],
+                            r["organization"],
+                            r["assigned_case_ids_json"],
+                            r["created_by_user_id"],
+                            r["created_at"],
+                            r["expires_at"],
+                            bool(r["is_used"]),
+                        ),
+                    )
+                    migrated_invites += 1
+                print(f"Processed {migrated_invites} invitation records.")
+
+            # --- 2f. Audit Logs (if present) ---
             if "audit_logs" in sqlite_tables:
                 scur.execute("SELECT * FROM audit_logs")
                 migrated_audits = 0

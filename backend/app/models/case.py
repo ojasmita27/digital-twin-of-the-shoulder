@@ -54,9 +54,12 @@ class ResearchCase(BaseModel):
     implantReferencePoints: List[Dict[str, Any]] = Field(default_factory=list)
     planningMeasurements: List[Dict[str, Any]] = Field(default_factory=list)
     registration: Optional[Dict[str, Any]] = None
+    boneQualityMetrics: Optional[Dict[str, Any]] = None
     reports: List[Dict[str, Any]] = Field(default_factory=list)
     viewerPreferences: Optional[Dict[str, Any]] = None
     createdByUserId: Optional[str] = None
+    assignedDoctorIds: List[str] = Field(default_factory=list)
+    isArchived: bool = False
 
 
 
