@@ -529,14 +529,15 @@ def test_separate_shoulder_bones_disconnected_and_touching():
     import pytest
     from backend.app.services.dicom_service import separate_shoulder_bones, DicomValidationError
 
+    # Axis 1 (row index) maps to +Y (Anterior -> Posterior); Axis 2 (col index) maps to -X; normal = +Z.
     analysis = {
-        "rowDirection": [1.0, 0.0, 0.0],
-        "columnDirection": [0.0, 1.0, 0.0],
+        "rowDirection": [0.0, 1.0, 0.0],
+        "columnDirection": [-1.0, 0.0, 0.0],
         "normalDirection": [0.0, 0.0, 1.0],
         "spacingMm": [1.0, 1.0, 1.0],
     }
 
-    # 1. Disconnected components: anterior (-Y) humerus and posterior (+Y) scapula
+    # 1. Disconnected components: anterior (-Y) humerus and posterior (+Y) scapula along axis 1
     mask_disconnected = np.zeros((16, 32, 16), dtype=bool)
     mask_disconnected[4:12, 2:10, 4:12] = True   # Anterior -> humerus
     mask_disconnected[4:12, 20:28, 4:12] = True  # Posterior -> scapula
@@ -548,8 +549,10 @@ def test_separate_shoulder_bones_disconnected_and_touching():
     assert res_disc["humerus"].sum() == 8 * 8 * 8
     assert np.array_equal(res_disc["scapula"] | res_disc["humerus"], mask_disconnected)
     assert not np.any(res_disc["scapula"] & res_disc["humerus"])
+    assert np.array_equal(res_disc["humerus"], mask_disconnected & (np.arange(32)[None, :, None] < 16))
+    assert np.array_equal(res_disc["scapula"], mask_disconnected & (np.arange(32)[None, :, None] >= 16))
 
-    # 2. Touching/overlapping single component: two spheres connected by a narrow bridge
+    # 2. Touching/overlapping single component: two spheres connected by a narrow bridge along axis 1 (+Y)
     zz, yy, xx = np.ogrid[:24, :48, :24]
     humerus_sphere = (zz - 12) ** 2 + (yy - 12) ** 2 + (xx - 12) ** 2 <= 7 ** 2
     scapula_sphere = (zz - 12) ** 2 + (yy - 34) ** 2 + (xx - 12) ** 2 <= 7 ** 2
@@ -562,7 +565,7 @@ def test_separate_shoulder_bones_disconnected_and_touching():
     assert res_touch["humerus"].sum() > 0
     assert not np.any(res_touch["scapula"] & res_touch["humerus"])
 
-    # 3. Unusual orientation / ambiguous AP separation (< 5 mm) -> manual_review_required
+    # 3. Ambiguous AP separation (< 5 mm along +Y axis 1, separated only along X axis 2) -> manual_review_required
     mask_ambiguous = np.zeros((16, 16, 32), dtype=bool)
     mask_ambiguous[4:12, 6:10, 2:10] = True
     mask_ambiguous[4:12, 7:11, 20:28] = True
@@ -573,3 +576,46 @@ def test_separate_shoulder_bones_disconnected_and_touching():
     empty_mask = np.zeros((8, 8, 8), dtype=bool)
     with pytest.raises(DicomValidationError):
         separate_shoulder_bones(empty_mask, analysis, ["scapula", "humerus"])
+
+
+def test_separate_shoulder_bones_orientation_fallback_parity_with_explicit_convention():
+    from backend.app.services.dicom_service import separate_shoulder_bones, derive_glenoid_region
+
+    # Explicit LPS test: rowDirection=[1, 0, 0] (+X along axis 1), columnDirection=[0, 1, 0] (+Y along axis 2)
+    mask = np.zeros((10, 12, 28), dtype=bool)
+    mask[2:8, 3:9, 2:8] = True    # Smaller column -> Anterior (-Y) -> humerus
+    mask[2:8, 3:9, 18:24] = True  # Larger column -> Posterior (+Y) -> scapula
+
+    explicit_analysis = {
+        "orientation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        "originMm": [0.0, 0.0, 0.0],
+        "spacingMm": [1.0, 1.0, 1.0],
+    }
+    fallback_analysis = {
+        "rowDirection": [1.0, 0.0, 0.0],
+        "columnDirection": [0.0, 1.0, 0.0],
+        "originMm": [0.0, 0.0, 0.0],
+        "spacingMm": [1.0, 1.0, 1.0],
+    }
+
+    res_exp, method_exp, meta_exp = separate_shoulder_bones(mask, explicit_analysis, ["scapula", "humerus"])
+    res_fb, method_fb, meta_fb = separate_shoulder_bones(mask, fallback_analysis, ["scapula", "humerus"])
+
+    assert method_exp == method_fb == "connected_components"
+    assert meta_exp == meta_fb
+    assert meta_fb["separationStatus"] == "verified"
+    assert np.array_equal(res_exp["scapula"], res_fb["scapula"])
+    assert np.array_equal(res_exp["humerus"], res_fb["humerus"])
+
+    # Verify voxel_to_patient, separate_shoulder_bones, and derive_glenoid_region agree on Posterior (+Y) scapula
+    hum_centroid = np.argwhere(res_fb["humerus"]).mean(axis=0)
+    scap_centroid = np.argwhere(res_fb["scapula"]).mean(axis=0)
+    hum_lps = voxel_to_patient(tuple(hum_centroid), [0.0, 0.0, 0.0], explicit_analysis["orientation"], [1.0, 1.0, 1.0])
+    scap_lps = voxel_to_patient(tuple(scap_centroid), [0.0, 0.0, 0.0], explicit_analysis["orientation"], [1.0, 1.0, 1.0])
+    assert scap_lps[1] > hum_lps[1]
+
+    glenoid_exp, _ = derive_glenoid_region(res_exp["scapula"], res_exp["humerus"], explicit_analysis)
+    glenoid_fb, _ = derive_glenoid_region(res_fb["scapula"], res_fb["humerus"], fallback_analysis)
+    assert glenoid_exp is not None and glenoid_fb is not None
+    assert np.array_equal(glenoid_exp, glenoid_fb)
+

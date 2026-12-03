@@ -1,0 +1,105 @@
+"""
+Isolated ShoulderTwin P1 Clinical Morphometry & Geometry Bridge Research Package.
+
+Research-only package (non-diagnostic). Strictly isolated from production FastAPI routers,
+database models/migrations, and React frontend components.
+"""
+
+from .classifications import GlenoidErosionFeatures, evaluate_walch_classification
+from .coordinate_frames import (
+    SUPPORTED_LENGTH_TO_MM,
+    AnatomicalLandmarkSet,
+    as_finite_float,
+    as_positive_float,
+    direction_to_canonical_lps,
+    jacobi_symmetric_eigen,
+    lps_point_to_ras,
+    normalize_coordinate_system,
+    points_to_canonical_lps_mm,
+    project_vector_onto_plane,
+    ras_point_to_lps,
+    se3_from_implant_transform_dict,
+    to_canonical_lps_mm,
+    unit_scale_to_mm,
+)
+from .geometry_bridge import (
+    PACKAGE_VERSION,
+    ATEResearchHandoff,
+    MeshGeometry,
+    ShoulderMorphometryBridge,
+    bridge_implant_candidate_frame,
+    load_mesh_bytes_as_lps_mm,
+)
+from .glenoid import (
+    analyze_glenoid_morphometry,
+    compute_friedman_version,
+    compute_maurer_beta_angle,
+    fit_glenoid_plane,
+)
+from .humeral_head import (
+    compute_humeral_head_subluxation,
+    extract_humeral_articular_roi,
+    fit_humeral_head_sphere,
+)
+from .result_types import (
+    ClinicalMorphometryReport,
+    CoordinateFrameName,
+    ExpertWalchAnnotation,
+    GeometricQuality,
+    GlenoidMorphometryResult,
+    GlenoidPlaneResult,
+    HumeralHeadFitResult,
+    HumeralSubluxationResult,
+    ImplantFrameBridgeResult,
+    MeasurementStatus,
+    MorphometryValidationError,
+    ScalarMeasurementResult,
+    WalchClassificationResult,
+    serialize_dataclass,
+)
+
+__all__ = [
+    "PACKAGE_VERSION",
+    "SUPPORTED_LENGTH_TO_MM",
+    "ATEResearchHandoff",
+    "AnatomicalLandmarkSet",
+    "ClinicalMorphometryReport",
+    "CoordinateFrameName",
+    "ExpertWalchAnnotation",
+    "GeometricQuality",
+    "GlenoidErosionFeatures",
+    "GlenoidMorphometryResult",
+    "GlenoidPlaneResult",
+    "HumeralHeadFitResult",
+    "HumeralSubluxationResult",
+    "ImplantFrameBridgeResult",
+    "MeasurementStatus",
+    "MeshGeometry",
+    "MorphometryValidationError",
+    "ScalarMeasurementResult",
+    "ShoulderMorphometryBridge",
+    "WalchClassificationResult",
+    "analyze_glenoid_morphometry",
+    "as_finite_float",
+    "as_positive_float",
+    "bridge_implant_candidate_frame",
+    "compute_friedman_version",
+    "compute_humeral_head_subluxation",
+    "compute_maurer_beta_angle",
+    "direction_to_canonical_lps",
+    "evaluate_walch_classification",
+    "extract_humeral_articular_roi",
+    "fit_glenoid_plane",
+    "fit_humeral_head_sphere",
+    "jacobi_symmetric_eigen",
+    "load_mesh_bytes_as_lps_mm",
+    "lps_point_to_ras",
+    "normalize_coordinate_system",
+    "points_to_canonical_lps_mm",
+    "project_vector_onto_plane",
+    "ras_point_to_lps",
+    "se3_from_implant_transform_dict",
+    "serialize_dataclass",
+    "to_canonical_lps_mm",
+    "unit_scale_to_mm",
+]

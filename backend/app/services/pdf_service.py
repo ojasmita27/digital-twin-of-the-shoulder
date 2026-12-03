@@ -90,15 +90,66 @@ def _build_report_lines(case_data: Dict[str, Any], user_role: str) -> List[str]:
         lines.append("   No anatomical landmarks recorded.")
 
     # 6 & 10. Measurements & Planning measurements
-    measurements = case_data.get("measurements") or []
+    raw_measurements = case_data.get("measurements")
+    planning_measurements = case_data.get("planningMeasurements") or []
+    measurement_lines: List[str] = []
+
+    if isinstance(raw_measurements, dict):
+        morphometric_fields = [
+            ("Glenoid Version", "glenoidVersionDeg", "deg"),
+            ("Glenoid Inclination", "glenoidInclinationDeg", "deg"),
+            ("Glenoid Height", "glenoidHeightMm", "mm"),
+            ("Glenoid Width", "glenoidWidthMm", "mm"),
+            ("Glenoid Subchondral Depth", "glenoidSubchondralDepthMm", "mm"),
+            ("Walch Classification", "walchClassification", ""),
+            ("Humeral Head Diameter", "humeralHeadDiameterMm", "mm"),
+            ("Humeral Neck-Shaft Angle", "humeralNeckShaftAngleDeg", "deg"),
+            ("Humeral Retroversion", "humeralRetroversionDeg", "deg"),
+            ("Humeral Head Offset", "humeralHeadOffsetMm", "mm"),
+        ]
+        for label, key, unit in morphometric_fields:
+            if raw_measurements.get(key) is not None:
+                suffix = f" {unit}" if unit else ""
+                measurement_lines.append(f"   - {label}: {raw_measurements.get(key)}{suffix}")
+        manual_items = raw_measurements.get("manualMeasurements")
+        list_items: List[Any] = list(manual_items) if isinstance(manual_items, list) else []
+    elif isinstance(raw_measurements, list):
+        list_items = list(raw_measurements)
+    else:
+        list_items = []
+
+    seen_ids = {item.get("id") for item in list_items if isinstance(item, dict) and item.get("id")}
+    if isinstance(planning_measurements, list):
+        for pm in planning_measurements:
+            if isinstance(pm, dict) and (not pm.get("id") or pm.get("id") not in seen_ids):
+                list_items.append(pm)
+
+    for m in list_items[:16]:
+        if not isinstance(m, dict):
+            continue
+        label = m.get("name") or m.get("label") or m.get("type") or "Measurement"
+        if m.get("type") == "angle" and m.get("angleDegrees") is not None:
+            try:
+                measurement_lines.append(f"   - {label}: {float(m['angleDegrees']):.2f} deg")
+            except (TypeError, ValueError):
+                measurement_lines.append(f"   - {label}: {m.get('angleDegrees')} deg")
+        elif m.get("value") is not None:
+            unit = m.get("unit") or m.get("displayUnit") or "mm"
+            measurement_lines.append(f"   - {label}: {m.get('value')} {unit}")
+        elif m.get("displayDistance") is not None or m.get("rawDistance") is not None:
+            val = m.get("displayDistance") if m.get("displayDistance") is not None else m.get("rawDistance")
+            unit = m.get("displayUnit") or m.get("unit") or "mm"
+            try:
+                measurement_lines.append(f"   - {label}: {float(val):.2f} {unit}")
+            except (TypeError, ValueError):
+                measurement_lines.append(f"   - {label}: {val} {unit}")
+        else:
+            measurement_lines.append(f"   - {label}: N/A")
+
     lines.append("")
-    lines.append(f"6. SPATIAL & PLANNING MEASUREMENTS ({len(measurements)})")
-    if measurements:
-        for m in measurements[:16]:
-            lines.append(
-                f"   - {m.get('name', m.get('type', 'Measurement'))}: "
-                f"{m.get('value', 'N/A')} {m.get('unit', 'mm')}"
-            )
+    lines.append(f"6. SPATIAL & PLANNING MEASUREMENTS ({len(measurement_lines)})")
+    if measurement_lines:
+        lines.extend(measurement_lines[:16])
     else:
         lines.append("   No measurements recorded.")
 

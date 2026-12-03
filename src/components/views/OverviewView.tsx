@@ -284,7 +284,20 @@ export const OverviewView: React.FC<OverviewViewProps> = ({
             </div>
             <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
               <Calendar className="w-3.5 h-3.5 text-slate-400" />
-              <span>12 Jan 2026</span>
+              <span>
+                {(() => {
+                  const rawDate = activeCase?.updatedAt || activeCase?.createdAt;
+                  if (!rawDate) return '—';
+                  const parsed = new Date(rawDate);
+                  return Number.isNaN(parsed.getTime())
+                    ? '—'
+                    : parsed.toLocaleDateString('en-GB', {
+                        day: '2-digit',
+                        month: 'short',
+                        year: 'numeric',
+                      });
+                })()}
+              </span>
             </div>
           </div>
         </div>

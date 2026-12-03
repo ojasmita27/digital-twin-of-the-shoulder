@@ -73,6 +73,12 @@ export const AdminView: React.FC<AdminViewProps> = ({ cases, onRefreshCases }) =
   const [editUserModalOpen, setEditUserModalOpen] = useState(false);
   const [assignModalOpen, setAssignModalOpen] = useState(false);
   const [selectedUser, setSelectedUser] = useState<UserProfile | null>(null);
+  const [confirmAction, setConfirmAction] = useState<
+    | { kind: 'toggle_user'; user: UserProfile; nextStatus: boolean }
+    | { kind: 'revoke_invite'; token: string; email: string }
+    | null
+  >(null);
+  const [isConfirmingAction, setIsConfirmingAction] = useState(false);
 
   // Invitation Form
   const [inviteEmail, setInviteEmail] = useState('');
@@ -152,26 +158,12 @@ export const AdminView: React.FC<AdminViewProps> = ({ cases, onRefreshCases }) =
   }, [auditLogs, auditFilterAction, searchQuery]);
 
   // Handlers
-  const handleToggleUserStatus = async (user: UserProfile) => {
-    const nextStatus = !user.isActive;
-    const confirmMessage = nextStatus
-      ? `Re-activate account for ${user.fullName}?`
-      : `Deactivate ${user.fullName}? This will instantly revoke all their active sessions and disconnect their access.`;
-
-    if (!window.confirm(confirmMessage)) return;
-
-    const res = await apiClient.updateUserStatus(user.id, {
-      isActive: nextStatus,
-      reason: nextStatus ? 'Re-activated by administrator' : 'Deactivated by administrator',
+  const handleToggleUserStatus = (user: UserProfile) => {
+    setConfirmAction({
+      kind: 'toggle_user',
+      user,
+      nextStatus: !user.isActive,
     });
-
-    if (res.data) {
-      setSuccessMsg(`User status updated for ${user.fullName}`);
-      setTimeout(() => setSuccessMsg(null), 3000);
-      fetchData();
-    } else {
-      setErrorMsg(res.error || 'Failed to update user status.');
-    }
   };
 
   const handleOpenEditUser = (user: UserProfile) => {
@@ -229,16 +221,41 @@ export const AdminView: React.FC<AdminViewProps> = ({ cases, onRefreshCases }) =
     }
   };
 
-  const handleRevokeInvitation = async (token: string, email: string) => {
-    if (!window.confirm(`Revoke invitation for ${email}? The invitation link will no longer work.`)) return;
+  const handleRevokeInvitation = (token: string, email: string) => {
+    setConfirmAction({ kind: 'revoke_invite', token, email });
+  };
 
-    const res = await apiClient.revokeInvitation(token);
-    if (res.data) {
-      setSuccessMsg(`Invitation for ${email} revoked.`);
-      setTimeout(() => setSuccessMsg(null), 3000);
-      fetchData();
-    } else {
-      setErrorMsg(res.error || 'Failed to revoke invitation.');
+  const handleConfirmAction = async () => {
+    if (!confirmAction) return;
+    setIsConfirmingAction(true);
+    try {
+      if (confirmAction.kind === 'toggle_user') {
+        const { user, nextStatus } = confirmAction;
+        const res = await apiClient.updateUserStatus(user.id, {
+          isActive: nextStatus,
+          reason: nextStatus ? 'Re-activated by administrator' : 'Deactivated by administrator',
+        });
+        if (res.data) {
+          setSuccessMsg(`User status updated for ${user.fullName}`);
+          setTimeout(() => setSuccessMsg(null), 3000);
+          fetchData();
+        } else {
+          setErrorMsg(res.error || 'Failed to update user status.');
+        }
+      } else {
+        const { token, email } = confirmAction;
+        const res = await apiClient.revokeInvitation(token);
+        if (res.data) {
+          setSuccessMsg(`Invitation for ${email} revoked.`);
+          setTimeout(() => setSuccessMsg(null), 3000);
+          fetchData();
+        } else {
+          setErrorMsg(res.error || 'Failed to revoke invitation.');
+        }
+      }
+      setConfirmAction(null);
+    } finally {
+      setIsConfirmingAction(false);
     }
   };
 
@@ -1381,6 +1398,66 @@ export const AdminView: React.FC<AdminViewProps> = ({ cases, onRefreshCases }) =
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 4: CONFIRM ADMINISTRATIVE ACTION */}
+      {confirmAction && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs select-none">
+          <div className="relative w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-6 overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setConfirmAction(null)}
+              disabled={isConfirmingAction}
+              className="absolute top-4 right-4 p-1.5 text-slate-400 hover:text-slate-700 rounded-lg"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <h2 className="text-base font-bold text-slate-900 dark:text-slate-100 mb-2">
+              {confirmAction.kind === 'toggle_user'
+                ? confirmAction.nextStatus
+                  ? 'Re-activate User Account'
+                  : 'Deactivate User Account'
+                : 'Revoke Invitation'}
+            </h2>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed mb-5">
+              {confirmAction.kind === 'toggle_user'
+                ? confirmAction.nextStatus
+                  ? `Re-activate account for ${confirmAction.user.fullName}?`
+                  : `Deactivate ${confirmAction.user.fullName}? This will instantly revoke all their active sessions and disconnect their access.`
+                : `Revoke invitation for ${confirmAction.email}? The invitation link will no longer work.`}
+            </p>
+
+            <div className="flex gap-2">
+              <button
+                type="button"
+                disabled={isConfirmingAction}
+                onClick={() => setConfirmAction(null)}
+                className="flex-1 py-2 text-xs text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isConfirmingAction}
+                onClick={() => void handleConfirmAction()}
+                className={`flex-1 py-2 text-xs font-semibold text-white rounded-lg cursor-pointer disabled:opacity-50 ${
+                  confirmAction.kind === 'toggle_user' && confirmAction.nextStatus
+                    ? 'bg-teal-700 hover:bg-teal-800'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
+              >
+                {isConfirmingAction
+                  ? 'Processing...'
+                  : confirmAction.kind === 'toggle_user'
+                  ? confirmAction.nextStatus
+                    ? 'Re-activate'
+                    : 'Deactivate'
+                  : 'Revoke Invitation'}
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -935,6 +935,20 @@ def list_case_versions(
     return {"versions": get_case_store().list_digital_twin_versions(case_id)}
 
 
+def _user_field(user: Any, attr: str, default: Any = None) -> Any:
+    val = user[attr] if isinstance(user, dict) and attr in user else getattr(user, attr, default)
+    return val.value if hasattr(val, "value") else val
+
+
+def _snapshot_measurements_list(raw_measurements: Any) -> List[Dict[str, Any]]:
+    if isinstance(raw_measurements, dict):
+        manual = raw_measurements.get("manualMeasurements")
+        return list(manual) if isinstance(manual, list) else []
+    if isinstance(raw_measurements, list):
+        return list(raw_measurements)
+    return []
+
+
 @router.post("/cases/{case_id}/versions", status_code=201)
 def create_case_version(
     case_id: str,
@@ -951,12 +965,12 @@ def create_case_version(
     ]
     version = get_case_store().create_digital_twin_version(
         case_id=case_id,
-        user_id=user.get("id"),
-        user_email=user.get("email"),
+        user_id=_user_field(user, "id"),
+        user_email=_user_field(user, "email"),
         segmentation_version=seg_ver,
         landmarks=case.landmarks or [],
         implant_plan=case.implantPlan or {},
-        measurements=case.measurements or [],
+        measurements=_snapshot_measurements_list(case.measurements),
         model_refs=model_refs,
         change_description=payload.changeDescription,
     )
@@ -991,7 +1005,8 @@ def compare_case_versions(
         "v2": ver2["versionNumber"],
         "segmentationVersionChanged": ver1.get("segmentationVersion") != ver2.get("segmentationVersion"),
         "landmarkCountDelta": len(ver2.get("landmarks") or []) - len(ver1.get("landmarks") or []),
-        "measurementCountDelta": len(ver2.get("measurements") or []) - len(ver1.get("measurements") or []),
+        "measurementCountDelta": len(_snapshot_measurements_list(ver2.get("measurements")))
+        - len(_snapshot_measurements_list(ver1.get("measurements"))),
         "implantPositionDeltaMm": implant_delta,
         "implantNameV1": (ver1.get("implantPlan") or {}).get("implantName"),
         "implantNameV2": (ver2.get("implantPlan") or {}).get("implantName"),
@@ -1010,12 +1025,23 @@ def restore_case_version(
     if not target:
         raise HTTPException(status_code=404, detail=f"Version {version_number} not found for case '{case_id}'.")
 
+    raw_measurements = target.get("measurements")
+    if isinstance(raw_measurements, dict):
+        restored_measurements: Optional[Dict[str, Any]] = raw_measurements
+    elif isinstance(raw_measurements, list) and raw_measurements:
+        restored_measurements = {
+            **(case.measurements if isinstance(case.measurements, dict) else {}),
+            "manualMeasurements": raw_measurements,
+        }
+    else:
+        restored_measurements = None
+
     updated = get_case_store().update_case(
         case_id,
         {
             "landmarks": target.get("landmarks") or [],
-            "implantPlan": target.get("implantPlan") or {},
-            "measurements": target.get("measurements") or [],
+            "implantPlan": target.get("implantPlan") or None,
+            "measurements": restored_measurements,
         },
     )
     return {
@@ -1042,7 +1068,7 @@ def download_case_pdf_report(
         raise HTTPException(status_code=403, detail="Access denied.")
 
     case_dict = case.model_dump() if hasattr(case, "model_dump") else dict(case)
-    pdf_bytes = generate_case_pdf_bytes(case_dict, user_role=user.get("role", "researcher"))
+    pdf_bytes = generate_case_pdf_bytes(case_dict, user_role=str(_user_field(user, "role", "researcher")))
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",

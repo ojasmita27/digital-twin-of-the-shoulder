@@ -19,6 +19,7 @@ import {
   RotateCcw,
   Info,
   ShieldAlert,
+  X,
 } from 'lucide-react';
 
 interface ImplantPlanningViewProps {
@@ -55,6 +56,13 @@ export const ImplantPlanningView: React.FC<ImplantPlanningViewProps> = ({
   const [selectedReferencePointId, setSelectedReferencePointId] = useState<string | null>(null);
   const [referencePointMode, setReferencePointMode] = useState(false);
   const [showReferencePoints, setShowReferencePoints] = useState(true);
+  const [referencePointModal, setReferencePointModal] = useState<
+    | { mode: 'create'; worldPoint: [number, number, number] }
+    | { mode: 'rename'; pointId: string }
+    | null
+  >(null);
+  const [referencePointNameInput, setReferencePointNameInput] = useState('');
+  const [isSavingReferencePoint, setIsSavingReferencePoint] = useState(false);
   const [planningMeasurements, setPlanningMeasurements] = useState<PlanningMeasurement[]>([]);
   const [measurementType, setMeasurementType] = useState<'point_to_point' | 'angle'>('point_to_point');
   const [measurementPoints, setMeasurementPoints] = useState<string[]>(['', '']);
@@ -432,25 +440,10 @@ export const ImplantPlanningView: React.FC<ImplantPlanningViewProps> = ({
     setStatus('Planning measurement saved.');
   };
 
-  const handleImplantReferencePoint = async (worldPoint: [number, number, number]) => {
+  const handleImplantReferencePoint = (worldPoint: [number, number, number]) => {
     if (!activeCase || !implantAsset) return;
-    const name = window.prompt('Name this implant reference point');
-    if (!name?.trim()) return;
-    const result = await apiClient.createImplantReferencePoint(activeCase.id, {
-      implantAssetId: implantAsset.id,
-      implantAssetVersion: implantAsset.version,
-      name: name.trim(),
-      coordinatesLocal: worldToImplantLocal(worldPoint),
-      coordinateUnit: patientModel?.unit || 'unknown',
-      unitVerified: Boolean(patientModel?.unitVerified),
-    });
-    if (!result.data) {
-      setError(result.error || 'The implant reference point could not be saved.');
-      return;
-    }
-    setReferencePoints((points) => [...points, result.data as ImplantReferencePoint]);
-    setReferencePointMode(false);
-    setStatus('Implant reference point saved.');
+    setReferencePointNameInput('');
+    setReferencePointModal({ mode: 'create', worldPoint });
   };
 
   const deleteReferencePoint = async () => {
@@ -464,17 +457,54 @@ export const ImplantPlanningView: React.FC<ImplantPlanningViewProps> = ({
     setSelectedReferencePointId(null);
   };
 
-  const renameReferencePoint = async () => {
+  const renameReferencePoint = () => {
     if (!activeCase || !selectedReferencePointId) return;
     const current = referencePoints.find((point) => point.id === selectedReferencePointId);
-    const name = window.prompt('Rename implant reference point', current?.name || '');
-    if (!name?.trim()) return;
-    const result = await apiClient.updateImplantReferencePoint(activeCase.id, selectedReferencePointId, { name: name.trim() });
-    if (!result.data) {
-      setError(result.error || 'The implant reference point could not be renamed.');
-      return;
+    setReferencePointNameInput(current?.name || '');
+    setReferencePointModal({ mode: 'rename', pointId: selectedReferencePointId });
+  };
+
+  const handleSubmitReferencePointModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeCase || !referencePointModal) return;
+    const trimmedName = referencePointNameInput.trim();
+    if (!trimmedName) return;
+
+    setIsSavingReferencePoint(true);
+    try {
+      if (referencePointModal.mode === 'create') {
+        if (!implantAsset) return;
+        const result = await apiClient.createImplantReferencePoint(activeCase.id, {
+          implantAssetId: implantAsset.id,
+          implantAssetVersion: implantAsset.version,
+          name: trimmedName,
+          coordinatesLocal: worldToImplantLocal(referencePointModal.worldPoint),
+          coordinateUnit: patientModel?.unit || 'unknown',
+          unitVerified: Boolean(patientModel?.unitVerified),
+        });
+        if (!result.data) {
+          setError(result.error || 'The implant reference point could not be saved.');
+          return;
+        }
+        setReferencePoints((points) => [...points, result.data as ImplantReferencePoint]);
+        setReferencePointMode(false);
+        setStatus('Implant reference point saved.');
+      } else {
+        const result = await apiClient.updateImplantReferencePoint(activeCase.id, referencePointModal.pointId, {
+          name: trimmedName,
+        });
+        if (!result.data) {
+          setError(result.error || 'The implant reference point could not be renamed.');
+          return;
+        }
+        setReferencePoints((points) => points.map((point) => (point.id === result.data?.id ? result.data : point)));
+        setStatus('Implant reference point renamed.');
+      }
+      setReferencePointModal(null);
+      setReferencePointNameInput('');
+    } finally {
+      setIsSavingReferencePoint(false);
     }
-    setReferencePoints((points) => points.map((point) => point.id === result.data?.id ? result.data : point));
   };
 
   const handleImplantImport = async (file: File) => {
@@ -994,6 +1024,64 @@ export const ImplantPlanningView: React.FC<ImplantPlanningViewProps> = ({
           </div>
         </div>
       </div>
+
+      {referencePointModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {referencePointModal.mode === 'create' ? 'Name Implant Reference Point' : 'Rename Implant Reference Point'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setReferencePointModal(null);
+                  setReferencePointNameInput('');
+                }}
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSubmitReferencePointModal} className="p-5 space-y-4 text-xs">
+              <div>
+                <label className="block text-slate-700 dark:text-slate-300 font-medium mb-1">
+                  Reference Point Label
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  required
+                  value={referencePointNameInput}
+                  onChange={(e) => setReferencePointNameInput(e.target.value)}
+                  placeholder="e.g. Baseplate Center, Inferior Peg Tip"
+                  className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-800 rounded px-3 py-2 text-slate-900 dark:text-slate-100 focus:outline-hidden focus:border-teal-500 dark:focus:border-cyan-500"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={isSavingReferencePoint}
+                  onClick={() => {
+                    setReferencePointModal(null);
+                    setReferencePointNameInput('');
+                  }}
+                  className="px-3.5 py-2 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingReferencePoint || !referencePointNameInput.trim()}
+                  className="px-4 py-2 text-xs font-semibold text-white bg-teal-600 hover:bg-teal-500 dark:bg-cyan-400 dark:hover:bg-cyan-300 dark:text-slate-950 disabled:opacity-50 rounded"
+                >
+                  {isSavingReferencePoint ? 'Saving...' : 'Save Reference Point'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

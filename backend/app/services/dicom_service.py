@@ -796,10 +796,12 @@ def separate_shoulder_bones(
     orientation_values = analysis.get("orientation")
     if orientation_values is None:
         orientation_values = [
-            *analysis.get("columnDirection", [0, 1, 0]),
             *analysis.get("rowDirection", [1, 0, 0]),
+            *analysis.get("columnDirection", [0, 1, 0]),
         ]
     orientation = np.asarray(orientation_values, dtype=np.float64)
+    if orientation.size != 6:
+        raise DicomValidationError("Patient orientation must contain exactly 6 direction cosines.")
     row_dir = orientation[:3]
     col_dir = orientation[3:]
     norm_dir = np.cross(row_dir, col_dir)

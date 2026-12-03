@@ -135,22 +135,30 @@ def generate_dataset_inventory(
     output_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Scan `<data_dir>/dicom` in read-only mode and generate an anonymized JSON
-    dataset readiness report.
+    Scan `<data_dir>/imaging` (and legacy `<data_dir>/dicom` fallback) in read-only mode
+    and generate an anonymized JSON dataset readiness report.
     """
-    dicom_root = os.path.join(data_dir, "dicom")
+    candidate_roots = [
+        ("imaging", os.path.join(data_dir, "imaging")),
+        ("dicom", os.path.join(data_dir, "dicom")),
+    ]
+    scanned_directories: List[str] = []
     cases_report: List[Dict[str, Any]] = []
     seen_ids: Dict[str, int] = {}
     duplicate_ids: List[str] = []
 
-    if os.path.isdir(dicom_root):
-        for entry in sorted(os.listdir(dicom_root)):
-            case_dir = os.path.join(dicom_root, entry)
+    for label, root_dir in candidate_roots:
+        if not os.path.isdir(root_dir):
+            continue
+        scanned_directories.append(label)
+        for entry in sorted(os.listdir(root_dir)):
+            case_dir = os.path.join(root_dir, entry)
             if not os.path.isdir(case_dir):
                 continue
             normalized_key = entry.strip().lower()
             seen_ids[normalized_key] = seen_ids.get(normalized_key, 0) + 1
             case_info = inspect_case_directory(case_dir, entry)
+            case_info["sourceDirectory"] = label
             if seen_ids[normalized_key] > 1:
                 case_info["issues"].append("duplicate_case_id")
                 case_info["readyForTraining"] = False
@@ -159,6 +167,7 @@ def generate_dataset_inventory(
 
     report = {
         "generatedAt": datetime.now(timezone.utc).isoformat(),
+        "scannedDirectories": scanned_directories,
         "totalCases": len(cases_report),
         "casesWithSeparateScapulaAndHumerus": sum(
             1 for c in cases_report if c["hasSeparateScapulaAndHumerus"]
@@ -182,7 +191,7 @@ def generate_dataset_inventory(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate ShoulderTwin CT dataset readiness report.")
-    parser.add_argument("--data-dir", default="data", help="Root data directory containing dicom/<case_id>/")
+    parser.add_argument("--data-dir", default="data", help="Root data directory containing imaging/<case_id>/ (or legacy dicom/<case_id>/)")
     parser.add_argument("--output", default="data/dataset_inventory.json", help="Output JSON report path")
     args = parser.parse_args()
     report = generate_dataset_inventory(data_dir=args.data_dir, output_path=args.output)

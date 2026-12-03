@@ -1,0 +1,162 @@
+"""
+ShoulderTwin Research-Only P2 AI-Assisted CT Segmentation Package.
+
+Isolated, memory-conscious pure-Python 3.11 stdlib pipeline with optional deep-learning
+model adapters (`TotalSegmentator`, `MONAI`), LPS-preserving volume preprocessing and mesh
+export, physical-spacing validation metrics, and morphometry/validation handoff adapters.
+"""
+
+from .classical_baseline import ClassicalBaselineConfig, ClassicalThresholdSegmentationAdapter
+from .evaluation import (
+    CrossBoneLeakageReport,
+    EvaluationCohortKind,
+    SegmentationEvaluationReport,
+    StructureEvaluationMetrics,
+    SurfaceDistanceResult,
+    check_cross_bone_leakage,
+    compute_surface_distance_metrics,
+    evaluate_binary_segmentation,
+    evaluate_segmentation_prediction,
+)
+from .mesh_export import (
+    ExtractedMesh,
+    InvalidMeshError,
+    decimate_mesh_vertex_clustering,
+    export_mesh_ply_bytes,
+    export_mesh_stl_bytes,
+    extract_surface_mesh_lps,
+    write_mesh_file,
+)
+from .model_interface import (
+    CARTILAGE_POLICY_NOTE,
+    AnatomicalStructure,
+    DevicePreference,
+    ModelMetadata,
+    RepresentationKind,
+    SegmentationModelAdapter,
+    SegmentationPrediction,
+    StructureMaskRecord,
+    StructureStatus,
+    compute_file_sha256,
+)
+from .monai_adapter import DEFAULT_MONAI_LABELS, MonaiAdapterConfig, MonaiSegmentationAdapter
+from .morphometry_adapter import (
+    SegmentationMorphometryHandoff,
+    export_segmentation_to_morphometry_and_validation,
+)
+from .pipeline import (
+    SegmentationPipelineConfig,
+    SegmentationPipelineResult,
+    SyntheticShoulderPhantom,
+    build_synthetic_shoulder_ct_phantom,
+    run_segmentation_pipeline,
+)
+from .postprocessing import (
+    ComponentSummary,
+    PostprocessConfig,
+    connected_components_3d,
+    derive_glenoid_and_humeral_subregions,
+    fill_interior_holes_3d,
+    filter_small_components,
+    postprocess_prediction,
+    separate_scapula_and_humerus,
+)
+from .preprocessing import (
+    ExecutionProfile,
+    PreprocessConfig,
+    PreprocessedCTVolume,
+    ROIBoundsVoxel,
+    iter_windowed_float32_chunks,
+    preprocess_ct_volume,
+)
+from .totals_model_adapter import (
+    DEFAULT_SHOULDER_ROI_SUBSET,
+    TOTALSEGMENTATOR_TASK_LICENSES,
+    TotalSegmentatorAdapter,
+    TotalSegmentatorConfig,
+)
+from .volume_io import (
+    COORDINATE_SYSTEM,
+    LENGTH_UNIT,
+    VOLUME_AXIS_ORDER,
+    CTSegmentationError,
+    CTVolume,
+    CompactInt16Volume,
+    CompactMask3D,
+    OptionalDependencyError,
+    VolumeProvenance,
+    build_volume_from_dicom_slices,
+    load_dicom_series_from_files,
+    load_nifti_volume,
+)
+
+__all__ = [
+    "CARTILAGE_POLICY_NOTE",
+    "COORDINATE_SYSTEM",
+    "DEFAULT_MONAI_LABELS",
+    "DEFAULT_SHOULDER_ROI_SUBSET",
+    "LENGTH_UNIT",
+    "TOTALSEGMENTATOR_TASK_LICENSES",
+    "VOLUME_AXIS_ORDER",
+    "AnatomicalStructure",
+    "CTSegmentationError",
+    "CTVolume",
+    "ClassicalBaselineConfig",
+    "ClassicalThresholdSegmentationAdapter",
+    "CompactInt16Volume",
+    "CompactMask3D",
+    "ComponentSummary",
+    "CrossBoneLeakageReport",
+    "DevicePreference",
+    "EvaluationCohortKind",
+    "ExecutionProfile",
+    "ExtractedMesh",
+    "InvalidMeshError",
+    "ModelMetadata",
+    "MonaiAdapterConfig",
+    "MonaiSegmentationAdapter",
+    "OptionalDependencyError",
+    "PostprocessConfig",
+    "PreprocessConfig",
+    "PreprocessedCTVolume",
+    "ROIBoundsVoxel",
+    "RepresentationKind",
+    "SegmentationEvaluationReport",
+    "SegmentationModelAdapter",
+    "SegmentationMorphometryHandoff",
+    "SegmentationPipelineConfig",
+    "SegmentationPipelineResult",
+    "SegmentationPrediction",
+    "StructureEvaluationMetrics",
+    "StructureMaskRecord",
+    "StructureStatus",
+    "SurfaceDistanceResult",
+    "SyntheticShoulderPhantom",
+    "TotalSegmentatorAdapter",
+    "TotalSegmentatorConfig",
+    "VolumeProvenance",
+    "build_synthetic_shoulder_ct_phantom",
+    "build_volume_from_dicom_slices",
+    "check_cross_bone_leakage",
+    "compute_file_sha256",
+    "compute_surface_distance_metrics",
+    "connected_components_3d",
+    "decimate_mesh_vertex_clustering",
+    "derive_glenoid_and_humeral_subregions",
+    "evaluate_binary_segmentation",
+    "evaluate_segmentation_prediction",
+    "export_mesh_ply_bytes",
+    "export_mesh_stl_bytes",
+    "export_segmentation_to_morphometry_and_validation",
+    "extract_surface_mesh_lps",
+    "fill_interior_holes_3d",
+    "filter_small_components",
+    "iter_windowed_float32_chunks",
+    "load_dicom_series_from_files",
+    "load_nifti_volume",
+    "postprocess_prediction",
+    "preprocess_ct_volume",
+    "run_segmentation_pipeline",
+    "separate_scapula_and_humerus",
+    "write_mesh_file",
+]
