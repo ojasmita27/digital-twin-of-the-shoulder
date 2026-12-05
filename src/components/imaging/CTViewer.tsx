@@ -7,6 +7,8 @@ import { ChevronLeft, ChevronRight, Crosshair, FileText, RotateCcw, ZoomIn, Zoom
 interface CTViewerProps {
   metadata?: CTSliceMetadata;
   caseId?: string;
+  targetSliceIndex?: number | null;
+  highlightedStructure?: string | null;
   onSliceChange?: (sliceIndex: number) => void;
   onPatientPositionChange?: (position: [number, number, number] | null) => void;
   onNavigateToAnatomy?: () => void;
@@ -51,7 +53,15 @@ function planeCrosshair(orientation: SliceOrientation, voxel: Voxel, metadata: C
   return [clamp(voxel[1], dimensions[1]), clamp(voxel[0], dimensions[0])];
 }
 
-export const CTViewer: React.FC<CTViewerProps> = ({ metadata, caseId, onSliceChange, onPatientPositionChange, onNavigateToAnatomy }) => {
+export const CTViewer: React.FC<CTViewerProps> = ({
+  metadata,
+  caseId,
+  targetSliceIndex = null,
+  highlightedStructure = null,
+  onSliceChange,
+  onPatientPositionChange,
+  onNavigateToAnatomy,
+}) => {
   const isRealSeries = Boolean(metadata?.sourceFiles?.length && caseId);
   const dimensions = metadata?.dimensionsVoxels || [metadata?.sliceCount || 1, metadata?.rows || 1, metadata?.columns || 1];
   const [voxel, setVoxel] = useState<Voxel>([
@@ -71,16 +81,33 @@ export const CTViewer: React.FC<CTViewerProps> = ({ metadata, caseId, onSliceCha
   const [showMask, setShowMask] = useState(true);
   const [drag, setDrag] = useState<{ x: number; y: number } | null>(null);
   const canvasRefs = useRef<Partial<Record<SliceOrientation, HTMLCanvasElement>>>({});
+  const seriesIdentityRef = useRef<string>('');
 
   useEffect(() => {
     if (!metadata) return;
+    const identity = `${caseId || 'none'}::${metadata.seriesInstanceUid || 'default'}`;
+    if (seriesIdentityRef.current !== identity) {
+      seriesIdentityRef.current = identity;
+      const targetZ =
+        targetSliceIndex !== null && targetSliceIndex !== undefined
+          ? Math.max(0, Math.min(dimensions[0] - 1, Math.round(targetSliceIndex) - 1))
+          : Math.floor(dimensions[0] / 2);
+      setVoxel([targetZ, Math.floor(dimensions[1] / 2), Math.floor(dimensions[2] / 2)]);
+      return;
+    }
     const next: Voxel = [
       Math.max(0, Math.min(dimensions[0] - 1, voxel[0])),
       Math.max(0, Math.min(dimensions[1] - 1, voxel[1])),
       Math.max(0, Math.min(dimensions[2] - 1, voxel[2])),
     ];
     if (next.some((value, index) => value !== voxel[index])) setVoxel(next);
-  }, [metadata?.seriesInstanceUid, dimensions[0], dimensions[1], dimensions[2]]);
+  }, [caseId, metadata?.seriesInstanceUid, dimensions[0], dimensions[1], dimensions[2]]);
+
+  useEffect(() => {
+    if (targetSliceIndex === null || targetSliceIndex === undefined) return;
+    const clamped = Math.max(0, Math.min(dimensions[0] - 1, Math.round(targetSliceIndex) - 1));
+    setVoxel((prev) => (prev[0] === clamped ? prev : [clamped, prev[1], prev[2]]));
+  }, [targetSliceIndex, dimensions[0]]);
 
   useEffect(() => {
     const position = metadata ? patientPoint(voxel, metadata) : null;
@@ -201,7 +228,10 @@ export const CTViewer: React.FC<CTViewerProps> = ({ metadata, caseId, onSliceCha
       </div>
       <div className="px-3 py-2 grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] font-mono text-slate-500 border-b border-slate-200 dark:border-slate-800">
         <span>Patient LPS: [{selectedText}]</span>
-        <span>Voxel: [{voxel.join(', ')}] / [{dimensions.join(' × ')}]</span>
+        <span>
+          Voxel: [{voxel.join(', ')}] / [{dimensions.join(' × ')}]
+          {highlightedStructure ? ` · Focus: ${highlightedStructure.replace(/_/g, ' ')}` : ''}
+        </span>
         <span>Spacing: {metadata?.sliceSpacingMm?.toFixed(2) || '—'} × {metadata?.pixelSpacingMm?.map((value) => value.toFixed(2)).join(' × ') || '—'} mm</span>
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-px bg-slate-200 dark:bg-slate-800">

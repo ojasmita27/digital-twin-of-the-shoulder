@@ -362,6 +362,9 @@ export interface ResearchCase {
   planningMeasurements?: PlanningMeasurement[];
   reports: ClinicalReport[];
   viewerPreferences?: ViewerPreferences;
+  registration?: Record<string, unknown>;
+  boneQualityMetrics?: Record<string, unknown>;
+  evidenceIntelligence?: Record<string, unknown>;
   createdByUserId?: string;
   assignedDoctorIds?: string[];
 }

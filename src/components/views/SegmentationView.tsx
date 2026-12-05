@@ -5,6 +5,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { ResearchCase, SegmentationJob } from '../../types/case';
+import { AnatomicalStructureKey } from '../../types/evidence';
 import { apiClient } from '../../services/apiClient';
 import { caseStorage } from '../../services/caseStorage';
 import { ANATOMY_IMAGES } from '../../assets/anatomyImages';
@@ -24,12 +25,32 @@ import {
 
 interface SegmentationViewProps {
   activeCase: ResearchCase | null;
+  highlightedStructure?: AnatomicalStructureKey | null;
+  targetSliceIndex?: number | null;
+  onClearFocus?: () => void;
+  onNavigateToEvidence?: () => void;
   onUpdateJob?: (job: SegmentationJob) => void;
   onNavigateToAnatomy?: () => void;
 }
 
+function mapStructureToSegmentationTarget(
+  key: AnatomicalStructureKey | null | undefined,
+): 'combined' | 'scapula' | 'humerus' | 'glenoid' {
+  if (!key) return 'combined';
+  if (key === 'glenoid' || key === 'glenoid_rim') return 'glenoid';
+  if (key === 'scapula' || key === 'acromion' || key === 'coracoid_process' || key === 'scapular_spine') {
+    return 'scapula';
+  }
+  if (key === 'humerus' || key === 'humeral_head') return 'humerus';
+  return 'combined';
+}
+
 export const SegmentationView: React.FC<SegmentationViewProps> = ({
   activeCase,
+  highlightedStructure = null,
+  targetSliceIndex = null,
+  onClearFocus,
+  onNavigateToEvidence,
   onUpdateJob,
   onNavigateToAnatomy,
 }) => {
@@ -46,11 +67,31 @@ export const SegmentationView: React.FC<SegmentationViewProps> = ({
   const [editSlice, setEditSlice] = useState(0);
   const [brushRadius, setBrushRadius] = useState(4);
   const [editMode, setEditMode] = useState<'add' | 'remove'>('add');
-  const [editStructure, setEditStructure] = useState<'combined' | 'scapula' | 'humerus' | 'glenoid'>('combined');
+  const [editStructure, setEditStructure] = useState<'combined' | 'scapula' | 'humerus' | 'glenoid'>(() =>
+    mapStructureToSegmentationTarget(highlightedStructure),
+  );
   const [pendingOperations, setPendingOperations] = useState<Array<{ x: number; y: number; radius: number; add: boolean }>>([]);
   const [redoOperations, setRedoOperations] = useState<Array<{ x: number; y: number; radius: number; add: boolean }>>([]);
   const [preview, setPreview] = useState<{ ctPreviewUrl: string; maskPreviewUrl?: string | null } | null>(null);
   const editorRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    if (highlightedStructure) {
+      setEditStructure(mapStructureToSegmentationTarget(highlightedStructure));
+      setPendingOperations([]);
+      setRedoOperations([]);
+    }
+  }, [highlightedStructure]);
+
+  useEffect(() => {
+    const sliceCount = activeCase?.imaging?.sliceCount || 1;
+    if (targetSliceIndex !== null && targetSliceIndex !== undefined) {
+      const clamped = Math.max(0, Math.min(sliceCount - 1, Math.round(targetSliceIndex) - 1));
+      setEditSlice(clamped);
+    } else {
+      setEditSlice((prev) => Math.max(0, Math.min(sliceCount - 1, prev)));
+    }
+  }, [activeCase?.id, activeCase?.imaging?.sliceCount, targetSliceIndex]);
 
   const toggleStructure = (struct: 'scapula' | 'humerus' | 'glenoid' | 'clavicle') => {
     setSelectedStructures((prev) =>
@@ -210,6 +251,43 @@ export const SegmentationView: React.FC<SegmentationViewProps> = ({
           <span className="text-amber-700 dark:text-amber-300 font-medium">Threshold Prototype</span>
         </div>
       </div>
+
+      {(highlightedStructure || targetSliceIndex) && (
+        <div className="p-3.5 rounded-lg bg-teal-50 dark:bg-cyan-950/30 border border-teal-200 dark:border-cyan-800/60 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="text-teal-900 dark:text-cyan-200">
+            <span className="font-mono font-semibold uppercase text-[10px] px-1.5 py-0.5 rounded bg-teal-600 text-white mr-2">
+              Evidence Focus
+            </span>
+            <span>
+              Inspecting segmentation target{' '}
+              <strong className="capitalize">
+                {(highlightedStructure || editStructure).replace(/_/g, ' ')}
+              </strong>
+              {` (Mask filter: ${editStructure}, Slice ${editSlice})`}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onNavigateToEvidence && (
+              <button
+                type="button"
+                onClick={onNavigateToEvidence}
+                className="text-[11px] font-medium text-teal-700 dark:text-cyan-300 hover:underline cursor-pointer"
+              >
+                Back to Evidence Intelligence
+              </button>
+            )}
+            {onClearFocus && (
+              <button
+                type="button"
+                onClick={onClearFocus}
+                className="text-[11px] px-2 py-0.5 rounded border border-teal-300 dark:border-cyan-700 text-teal-800 dark:text-cyan-200 hover:bg-teal-100 dark:hover:bg-cyan-900/40 cursor-pointer"
+              >
+                Clear Focus
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Honest Scientific Status Banner */}
       <div className="p-4 rounded-lg bg-amber-50 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/50 text-xs text-amber-900 dark:text-amber-200/95 space-y-2 shadow-xs">
@@ -402,7 +480,7 @@ export const SegmentationView: React.FC<SegmentationViewProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="text-xs font-mono text-slate-300">AXIAL MASK CORRECTION · 2D SLICE PROTOTYPE</div>
                 <div className="flex flex-wrap gap-2">
-                  {(['combined', 'scapula', 'humerus'] as const).map((struct) => (
+                  {(['combined', 'scapula', 'humerus', 'glenoid'] as const).map((struct) => (
                     <button
                       key={struct}
                       type="button"

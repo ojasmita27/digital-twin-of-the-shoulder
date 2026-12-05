@@ -10,6 +10,16 @@ export interface ProceduralShoulderModel {
   scapulaGroup: THREE.Group;
   humerusGroup: THREE.Group;
   implantGroup: THREE.Group;
+  partMeshes: {
+    glenoid: THREE.Mesh;
+    cartilage: THREE.Mesh;
+    blade: THREE.Mesh;
+    acromion: THREE.Mesh;
+    coracoid: THREE.Mesh;
+    humeralHead: THREE.Mesh;
+    tuberosity: THREE.Mesh;
+    shaft: THREE.Mesh;
+  };
   materials: {
     scapula: THREE.MeshStandardMaterial;
     humerus: THREE.MeshStandardMaterial;
@@ -87,7 +97,6 @@ export function buildProceduralShoulder(): ProceduralShoulderModel {
 
   // --- 1. SCAPULA ANATOMY ---
   // A. Glenoid Vault & Pear-shaped Fossa
-  // The glenoid cavity is an inverted tear-drop / pear shape
   const glenoidProfile = new THREE.Shape();
   glenoidProfile.moveTo(0, 18); // Superior pole
   glenoidProfile.bezierCurveTo(7, 16, 11, 8, 11, 0); // Upper anterior rim
@@ -106,8 +115,8 @@ export function buildProceduralShoulder(): ProceduralShoulderModel {
 
   const glenoidGeo = new THREE.ExtrudeGeometry(glenoidProfile, glenoidExtrudeSettings);
   glenoidGeo.center();
-  // Slight concave curvature for articular socket
-  const glenoidMesh = new THREE.Mesh(glenoidGeo, scapulaMaterial);
+  const glenoidMesh = new THREE.Mesh(glenoidGeo, scapulaMaterial.clone());
+  glenoidMesh.name = 'glenoid';
   glenoidMesh.rotation.y = Math.PI / 2; // Glenoid facing laterally (towards +X)
   glenoidMesh.position.set(0, 0, 0);
   glenoidMesh.castShadow = true;
@@ -117,18 +126,18 @@ export function buildProceduralShoulder(): ProceduralShoulderModel {
   // Articular Cartilage layer over glenoid face
   const cartilageGeo = new THREE.RingGeometry(2, 12, 32);
   const cartilageMesh = new THREE.Mesh(cartilageGeo, cartilageMaterial);
+  cartilageMesh.name = 'glenoid_cartilage';
   cartilageMesh.rotation.y = Math.PI / 2;
   cartilageMesh.position.set(7.5, 0, 0);
   scapulaGroup.add(cartilageMesh);
 
   // B. Scapular Neck & Subscapular Fossa (Main Blade Body)
-  // Triangular thin blade extending medially (-X) and inferiorly (-Y)
   const bladeShape = new THREE.Shape();
-  bladeShape.moveTo(-5, 0); // Near glenoid neck
-  bladeShape.lineTo(-75, 45); // Superior angle
-  bladeShape.lineTo(-120, -10); // Medial / vertebral border
-  bladeShape.lineTo(-45, -110); // Inferior angle
-  bladeShape.bezierCurveTo(-25, -70, -15, -30, -5, 0); // Lateral border returning to neck
+  bladeShape.moveTo(-5, 0);
+  bladeShape.lineTo(-75, 45);
+  bladeShape.lineTo(-120, -10);
+  bladeShape.lineTo(-45, -110);
+  bladeShape.bezierCurveTo(-25, -70, -15, -30, -5, 0);
 
   const bladeGeo = new THREE.ExtrudeGeometry(bladeShape, {
     depth: 4.5,
@@ -138,50 +147,50 @@ export function buildProceduralShoulder(): ProceduralShoulderModel {
     bevelThickness: 2,
   });
   bladeGeo.center();
-  const bladeMesh = new THREE.Mesh(bladeGeo, scapulaMaterial);
+  const bladeMesh = new THREE.Mesh(bladeGeo, scapulaMaterial.clone());
+  bladeMesh.name = 'scapula_blade';
   bladeMesh.position.set(-48, -25, -2);
-  bladeMesh.rotation.y = 0.12; // Anatomical anteversion of scapular blade
+  bladeMesh.rotation.y = 0.12;
   bladeMesh.castShadow = true;
   bladeMesh.receiveShadow = true;
   scapulaGroup.add(bladeMesh);
 
   // C. Spine of the Scapula & Acromion Process
-  // The spine rises from posterior blade surface and arches laterally into the acromion roof
   const acromionCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(-60, 15, -12), // Medial triangular start of spine
-    new THREE.Vector3(-30, 22, -18), // Mid-spine crest
-    new THREE.Vector3(-5, 30, -14),  // Acromial angle
-    new THREE.Vector3(12, 32, -4),   // Posterior acromion
-    new THREE.Vector3(15, 30, 12),   // Anterior acromial tip (overhanging glenohumeral joint)
+    new THREE.Vector3(-60, 15, -12),
+    new THREE.Vector3(-30, 22, -18),
+    new THREE.Vector3(-5, 30, -14),
+    new THREE.Vector3(12, 32, -4),
+    new THREE.Vector3(15, 30, 12),
   ]);
 
   const acromionGeo = new THREE.TubeGeometry(acromionCurve, 32, 5.5, 12, false);
-  const acromionMesh = new THREE.Mesh(acromionGeo, scapulaMaterial);
+  const acromionMesh = new THREE.Mesh(acromionGeo, scapulaMaterial.clone());
+  acromionMesh.name = 'acromion_spine';
   acromionMesh.castShadow = true;
   acromionMesh.receiveShadow = true;
   scapulaGroup.add(acromionMesh);
 
   // D. Coracoid Process
-  // Hook-like projection anteriorly and superiorly
   const coracoidCurve = new THREE.CatmullRomCurve3([
-    new THREE.Vector3(-2, 8, 14),   // Base arising from superior glenoid neck
-    new THREE.Vector3(4, 18, 22),   // Ascending vertical pillar
-    new THREE.Vector3(14, 19, 25),  // Anterior bend
-    new THREE.Vector3(22, 17, 24),  // Coracoid apex (pectoralis minor attachment)
+    new THREE.Vector3(-2, 8, 14),
+    new THREE.Vector3(4, 18, 22),
+    new THREE.Vector3(14, 19, 25),
+    new THREE.Vector3(22, 17, 24),
   ]);
   const coracoidGeo = new THREE.TubeGeometry(coracoidCurve, 20, 3.8, 10, false);
-  const coracoidMesh = new THREE.Mesh(coracoidGeo, scapulaMaterial);
+  const coracoidMesh = new THREE.Mesh(coracoidGeo, scapulaMaterial.clone());
+  coracoidMesh.name = 'coracoid_process';
   coracoidMesh.castShadow = true;
   coracoidMesh.receiveShadow = true;
   scapulaGroup.add(coracoidMesh);
 
   // --- 2. PROXIMAL HUMERUS ANATOMY ---
   // A. Hemispherical Humeral Head
-  // Articulates with glenoid socket (+X side)
   const headGeo = new THREE.SphereGeometry(24, 32, 24, 0, Math.PI * 2, 0, Math.PI * 0.65);
-  const headMesh = new THREE.Mesh(headGeo, humerusMaterial);
-  // Positioned directly facing glenoid face with physiological 3mm joint space
-  headMesh.rotation.z = -Math.PI / 2 + 0.35; // ~135 degree neck-shaft angle
+  const headMesh = new THREE.Mesh(headGeo, humerusMaterial.clone());
+  headMesh.name = 'humeral_head';
+  headMesh.rotation.z = -Math.PI / 2 + 0.35;
   headMesh.position.set(0, 0, 0);
   headMesh.castShadow = true;
   headMesh.receiveShadow = true;
@@ -189,7 +198,8 @@ export function buildProceduralShoulder(): ProceduralShoulderModel {
 
   // B. Greater & Lesser Tuberosities & Bicipital Groove
   const tuberosityGeo = new THREE.CylinderGeometry(18, 20, 22, 24);
-  const tuberosityMesh = new THREE.Mesh(tuberosityGeo, humerusMaterial);
+  const tuberosityMesh = new THREE.Mesh(tuberosityGeo, humerusMaterial.clone());
+  tuberosityMesh.name = 'humeral_tuberosities';
   tuberosityMesh.position.set(16, -14, 0);
   tuberosityMesh.rotation.z = 0.25;
   tuberosityMesh.castShadow = true;
@@ -198,7 +208,8 @@ export function buildProceduralShoulder(): ProceduralShoulderModel {
 
   // C. Humeral Diaphysis / Shaft extending inferiorly
   const shaftGeo = new THREE.CylinderGeometry(15, 12, 110, 24);
-  const shaftMesh = new THREE.Mesh(shaftGeo, humerusMaterial);
+  const shaftMesh = new THREE.Mesh(shaftGeo, humerusMaterial.clone());
+  shaftMesh.name = 'humeral_shaft';
   shaftMesh.position.set(18, -75, 0);
   shaftMesh.castShadow = true;
   shaftMesh.receiveShadow = true;
@@ -208,21 +219,18 @@ export function buildProceduralShoulder(): ProceduralShoulderModel {
   humerusGroup.position.set(32, 0, 0);
 
   // --- 3. VIRTUAL ARTHROPLASTY IMPLANTS (Pre-configured for reverse TSA) ---
-  // Metaglene baseplate (attached to glenoid)
   const baseplateGeo = new THREE.CylinderGeometry(14, 14, 4, 32);
   const baseplateMesh = new THREE.Mesh(baseplateGeo, implantMetalMaterial);
   baseplateMesh.rotation.z = Math.PI / 2;
   baseplateMesh.position.set(2, 0, 0);
   implantGroup.add(baseplateMesh);
 
-  // Glenosphere (39mm spherical implant head)
   const glenosphereGeo = new THREE.SphereGeometry(19.5, 32, 32, 0, Math.PI * 2, 0, Math.PI * 0.58);
   const glenosphereMesh = new THREE.Mesh(glenosphereGeo, implantMetalMaterial);
   glenosphereMesh.rotation.z = -Math.PI / 2;
   glenosphereMesh.position.set(6, 0, 0);
   implantGroup.add(glenosphereMesh);
 
-  // Humeral Stem & Polyethylene Cup
   const humeralCupGeo = new THREE.CylinderGeometry(18, 16, 8, 32);
   const humeralCupMesh = new THREE.Mesh(humeralCupGeo, implantPolyMaterial);
   humeralCupMesh.rotation.z = Math.PI / 2;
@@ -244,6 +252,16 @@ export function buildProceduralShoulder(): ProceduralShoulderModel {
     scapulaGroup,
     humerusGroup,
     implantGroup,
+    partMeshes: {
+      glenoid: glenoidMesh,
+      cartilage: cartilageMesh,
+      blade: bladeMesh,
+      acromion: acromionMesh,
+      coracoid: coracoidMesh,
+      humeralHead: headMesh,
+      tuberosity: tuberosityMesh,
+      shaft: shaftMesh,
+    },
     materials: {
       scapula: scapulaMaterial,
       humerus: humerusMaterial,

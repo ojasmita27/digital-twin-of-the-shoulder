@@ -55,6 +55,7 @@ class ResearchCase(BaseModel):
     planningMeasurements: List[Dict[str, Any]] = Field(default_factory=list)
     registration: Optional[Dict[str, Any]] = None
     boneQualityMetrics: Optional[Dict[str, Any]] = None
+    evidenceIntelligence: Optional[Dict[str, Any]] = None
     reports: List[Dict[str, Any]] = Field(default_factory=list)
     viewerPreferences: Optional[Dict[str, Any]] = None
     createdByUserId: Optional[str] = None

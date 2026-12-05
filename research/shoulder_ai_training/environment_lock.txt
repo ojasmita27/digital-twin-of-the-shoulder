@@ -1,0 +1,12 @@
+# Pinned isolated GPU/Kaggle research environment for ShoulderTwin P4.
+# Do NOT install these packages into the host production web/API runtime unless running dedicated GPU research.
+# Python target: 3.11.x (or Kaggle GPU image Python 3.10/3.11)
+
+torch==2.4.1
+monai==1.4.0
+nibabel==5.3.1
+numpy==1.26.4
+scipy==1.14.1
+pydicom==2.4.4
+nnunetv2==2.5.1
+scikit-image==0.24.0

@@ -16,6 +16,7 @@ from ..models.case import ResearchCase
 from ..models.user import UserRole
 from ..storage import get_case_store
 from ..services.mesh_quality import MeshParseError, analyze_mesh
+from ..services.evidence_engine import mark_evidence_stale_on_mutation
 from ..services.transforms import (
     CANONICAL_EULER_ORDER,
     euler_xyz_to_matrix,
@@ -397,7 +398,13 @@ async def create_case_landmark(
         "verificationStatus": "unverified",
         "coordinatesMm": _validate_point(payload.coordinatesMm, "coordinatesMm"),
     }
-    updated = get_case_store().update_case(case_id, {"landmarks": [*case.landmarks, landmark]})
+    updated = get_case_store().update_case(
+        case_id,
+        {
+            "landmarks": [*case.landmarks, landmark],
+            "evidenceIntelligence": mark_evidence_stale_on_mutation(case, f"Landmark '{landmark['name']}' added"),
+        },
+    )
     if not updated:
         raise HTTPException(status_code=500, detail="The landmark could not be saved.")
     return landmark
@@ -422,6 +429,7 @@ async def update_case_landmark(
     updated_landmark = {**existing, **payload.model_dump(exclude_unset=True), "updatedAt": datetime.now(timezone.utc).isoformat()}
     updated = get_case_store().update_case(case_id, {
         "landmarks": [updated_landmark if item.get("id") == landmark_id else item for item in case.landmarks],
+        "evidenceIntelligence": mark_evidence_stale_on_mutation(case, f"Landmark '{updated_landmark.get('name', landmark_id)}' modified"),
     })
     if not updated:
         raise HTTPException(status_code=500, detail="The landmark could not be updated.")
@@ -437,7 +445,13 @@ async def delete_case_landmark(
     case = _case_for_user(case_id, authorization, modify=True)
     if not any(item.get("id") == landmark_id for item in case.landmarks):
         raise HTTPException(status_code=404, detail="The landmark was not found.")
-    if not get_case_store().update_case(case_id, {"landmarks": [item for item in case.landmarks if item.get("id") != landmark_id]}):
+    if not get_case_store().update_case(
+        case_id,
+        {
+            "landmarks": [item for item in case.landmarks if item.get("id") != landmark_id],
+            "evidenceIntelligence": mark_evidence_stale_on_mutation(case, "Anatomical landmark deleted"),
+        },
+    ):
         raise HTTPException(status_code=500, detail="The landmark could not be deleted.")
 
 
@@ -958,7 +972,10 @@ async def upload_case_model(
     }
     meshes = [mesh for mesh in case.meshes if mesh.get("id") != model_id]
     meshes.append(model)
-    updates: Dict[str, Any] = {"meshes": meshes}
+    updates: Dict[str, Any] = {
+        "meshes": meshes,
+        "evidenceIntelligence": mark_evidence_stale_on_mutation(case, f"3D model '{filename}' uploaded"),
+    }
     if case.implantPlan and case.implantPlan.get("patientModelId") != model_id:
         updates["implantPlan"] = {**case.implantPlan, "planningStatus": "stale"}
     if not get_case_store().update_case(case_id, updates):
@@ -1034,6 +1051,7 @@ async def delete_case_model(
                 if item.get("modelId") != model_id
             ],
         },
+        "evidenceIntelligence": mark_evidence_stale_on_mutation(case, f"3D model '{model.get('filename', model_id)}' deleted"),
     })
     if not updated:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="The model could not be removed from the case.")

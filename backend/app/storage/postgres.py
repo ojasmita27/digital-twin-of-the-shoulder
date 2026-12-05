@@ -178,6 +178,7 @@ class PostgresCaseStore:
                             implant_reference_points_json TEXT NOT NULL DEFAULT '[]',
                             registration_json TEXT,
                             bone_quality_metrics_json TEXT,
+                            evidence_intelligence_json TEXT,
                             reports_json TEXT NOT NULL DEFAULT '[]',
                             viewer_preferences_json TEXT,
                             created_by_user_id TEXT,
@@ -333,6 +334,40 @@ class PostgresCaseStore:
                     cur.execute(
                         "INSERT INTO schema_migrations (version, description, applied_at) VALUES (%s, %s, %s) ON CONFLICT (version) DO UPDATE SET description = EXCLUDED.description",
                         (4, "Add registration_json, bone_quality_metrics_json, and backfill ownership/archive columns", datetime.now(timezone.utc).isoformat()),
+                    )
+
+                if current_version < 5:
+                    cur.execute("ALTER TABLE cases ADD COLUMN IF NOT EXISTS evidence_intelligence_json TEXT")
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS evidence_audit_events (
+                            id TEXT PRIMARY KEY,
+                            case_id TEXT NOT NULL REFERENCES cases(id) ON DELETE CASCADE,
+                            structure_key TEXT NOT NULL,
+                            previous_status TEXT,
+                            new_status TEXT NOT NULL,
+                            action TEXT NOT NULL,
+                            reviewer_id TEXT,
+                            reviewer_email TEXT,
+                            notes TEXT,
+                            details_json TEXT NOT NULL DEFAULT '{}',
+                            created_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    cur.execute("CREATE INDEX IF NOT EXISTS idx_evidence_audit_case ON evidence_audit_events(case_id, created_at DESC)")
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description, applied_at) VALUES (%s, %s, %s) ON CONFLICT (version) DO UPDATE SET description = EXCLUDED.description",
+                        (5, "Add evidence_intelligence_json and evidence_audit_events for Module 1", datetime.now(timezone.utc).isoformat()),
+                    )
+
+                if current_version < 6:
+                    cur.execute("ALTER TABLE evidence_audit_events DROP CONSTRAINT IF EXISTS evidence_audit_events_case_id_fkey")
+                    cur.execute("ALTER TABLE evidence_audit_events ADD COLUMN IF NOT EXISTS case_deleted BOOLEAN NOT NULL DEFAULT FALSE")
+                    cur.execute("ALTER TABLE evidence_audit_events ADD COLUMN IF NOT EXISTS retention_policy TEXT NOT NULL DEFAULT 'retained_no_phi'")
+                    cur.execute(
+                        "INSERT INTO schema_migrations (version, description, applied_at) VALUES (%s, %s, %s) ON CONFLICT (version) DO UPDATE SET description = EXCLUDED.description",
+                        (6, "Retain non-PHI evidence_audit_events across case deletion with case_deleted tombstone", datetime.now(timezone.utc).isoformat()),
                     )
 
         self._seed_default_users()
@@ -1026,6 +1061,7 @@ class PostgresCaseStore:
             planningMeasurements=_parse_json_list(row.get("planning_measurements_json")),
             registration=_parse_json_optional(row.get("registration_json"), None),
             boneQualityMetrics=_parse_json_optional(row.get("bone_quality_metrics_json"), None),
+            evidenceIntelligence=_parse_json_optional(row.get("evidence_intelligence_json"), None),
             reports=_parse_json_list(row.get("reports_json")),
             viewerPreferences=_parse_json_optional(row.get("viewer_preferences_json"), None),
             isDemo=bool(row.get("is_demo", False)),
@@ -1108,7 +1144,7 @@ class PostgresCaseStore:
                         landmarks_json, measurements_json, planning_measurements_json,
                         implant_plan_json, planning_versions_json, implant_assets_json,
                         implant_reference_points_json, registration_json, bone_quality_metrics_json,
-                        reports_json, viewer_preferences_json,
+                        evidence_intelligence_json, reports_json, viewer_preferences_json,
                         created_by_user_id, assigned_doctor_ids_json, is_archived
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s,
@@ -1117,7 +1153,7 @@ class PostgresCaseStore:
                         '[]', NULL, '[]',
                         NULL, '[]', '[]',
                         '[]', NULL, NULL,
-                        '[]', NULL,
+                        NULL, '[]', NULL,
                         %s, '[]', FALSE
                     )
                     """,
@@ -1188,6 +1224,9 @@ class PostgresCaseStore:
         bone_quality_metrics = updates.get("boneQualityMetrics", getattr(existing, "boneQualityMetrics", None))
         bone_quality_metrics_json = _dump_json_value(bone_quality_metrics, None)
 
+        evidence_intelligence = updates.get("evidenceIntelligence", getattr(existing, "evidenceIntelligence", None))
+        evidence_intelligence_json = _dump_json_value(evidence_intelligence, None)
+
         reports = updates.get("reports", getattr(existing, "reports", []))
         reports_json = _dump_json_value(reports, "[]")
 
@@ -1222,6 +1261,7 @@ class PostgresCaseStore:
                         planning_measurements_json = %s,
                         registration_json = %s,
                         bone_quality_metrics_json = %s,
+                        evidence_intelligence_json = %s,
                         reports_json = %s,
                         viewer_preferences_json = %s,
                         assigned_doctor_ids_json = %s,
@@ -1247,6 +1287,7 @@ class PostgresCaseStore:
                         planning_measurements_json,
                         registration_json,
                         bone_quality_metrics_json,
+                        evidence_intelligence_json,
                         reports_json,
                         viewer_preferences_json,
                         assigned_doctor_ids_json,
@@ -1271,8 +1312,40 @@ class PostgresCaseStore:
                 return cur.rowcount > 0
 
     def delete_case(self, case_id: str) -> bool:
+        now_iso = datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
             with conn.cursor() as cur:
+                cur.execute("SELECT 1 FROM cases WHERE id = %s", (case_id,))
+                if not cur.fetchone():
+                    return False
+                cur.execute(
+                    "UPDATE evidence_audit_events SET case_deleted = TRUE WHERE case_id = %s",
+                    (case_id,),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO evidence_audit_events (
+                        id, case_id, structure_key, previous_status, new_status,
+                        action, reviewer_id, reviewer_email, notes, details_json,
+                        case_deleted, retention_policy, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        f"evi-{uuid.uuid4().hex[:10]}",
+                        case_id,
+                        "all",
+                        None,
+                        "CASE_DELETED",
+                        "CASE_DELETED",
+                        None,
+                        None,
+                        "Case record deleted; non-PHI evidence verification audit trail retained.",
+                        json.dumps({"retentionPolicy": "retained_no_phi"}),
+                        True,
+                        "retained_no_phi",
+                        now_iso,
+                    ),
+                )
                 cur.execute("DELETE FROM cases WHERE id = %s", (case_id,))
                 return cur.rowcount > 0
 
@@ -1281,6 +1354,7 @@ class PostgresCaseStore:
             raise RuntimeError("clear() is disabled in production.")
         with self._get_connection() as conn:
             with conn.cursor() as cur:
+                cur.execute("DELETE FROM evidence_audit_events")
                 cur.execute("DELETE FROM digital_twin_versions")
                 cur.execute("DELETE FROM cases")
 
@@ -1367,3 +1441,98 @@ class PostgresCaseStore:
             "modelRefs": _parse_json_list(row["model_refs_json"]),
             "changeDescription": row["change_description"],
         }
+
+    # ================= Evidence Intelligence Audit =================
+
+    def record_evidence_audit(
+        self,
+        case_id: str,
+        structure_key: str,
+        new_status: str,
+        action: str,
+        previous_status: Optional[str] = None,
+        reviewer_id: Optional[str] = None,
+        reviewer_email: Optional[str] = None,
+        notes: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        event_id = f"evi-{uuid.uuid4().hex[:10]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        details_dict = details or {}
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO evidence_audit_events (
+                        id, case_id, structure_key, previous_status, new_status,
+                        action, reviewer_id, reviewer_email, notes, details_json,
+                        case_deleted, retention_policy, created_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        event_id,
+                        case_id,
+                        structure_key,
+                        previous_status,
+                        new_status,
+                        action,
+                        reviewer_id,
+                        reviewer_email,
+                        notes,
+                        json.dumps(details_dict),
+                        False,
+                        "retained_no_phi",
+                        now_iso,
+                    ),
+                )
+        return {
+            "id": event_id,
+            "caseId": case_id,
+            "structureKey": structure_key,
+            "previousStatus": previous_status,
+            "newStatus": new_status,
+            "action": action,
+            "reviewerId": reviewer_id,
+            "reviewerEmail": reviewer_email,
+            "notes": notes,
+            "details": details_dict,
+            "caseDeleted": False,
+            "retentionPolicy": "retained_no_phi",
+            "createdAt": now_iso,
+        }
+
+    @staticmethod
+    def _row_to_evidence_audit(r: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "id": r["id"],
+            "caseId": r["case_id"],
+            "structureKey": r["structure_key"],
+            "previousStatus": r["previous_status"],
+            "newStatus": r["new_status"],
+            "action": r["action"],
+            "reviewerId": r["reviewer_id"],
+            "reviewerEmail": r["reviewer_email"],
+            "notes": r["notes"],
+            "details": _parse_json_optional(r["details_json"], {}),
+            "caseDeleted": bool(r.get("case_deleted", False)),
+            "retentionPolicy": r.get("retention_policy") or "retained_no_phi",
+            "createdAt": r["created_at"],
+        }
+
+    def list_evidence_audit(self, case_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM evidence_audit_events WHERE case_id = %s ORDER BY created_at DESC LIMIT %s",
+                    (case_id, limit),
+                )
+                return [self._row_to_evidence_audit(r) for r in cur.fetchall()]
+
+    def list_retained_evidence_audit(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM evidence_audit_events ORDER BY created_at DESC LIMIT %s",
+                    (limit,),
+                )
+                return [self._row_to_evidence_audit(r) for r in cur.fetchall()]

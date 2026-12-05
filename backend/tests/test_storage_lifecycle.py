@@ -329,7 +329,7 @@ class TestMigrationSafetyAndHardening(unittest.TestCase):
 
         conn = sqlite3.connect(legacy_db)
         versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        self.assertEqual(versions, [1, 2, 3, 4])
+        self.assertEqual(versions, [1, 2, 3, 4, 5, 6])
         self.assertEqual(versions[-1], LATEST_SQLITE_SCHEMA_VERSION)
         fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
         self.assertEqual(fk_violations, [])
@@ -579,6 +579,7 @@ class TestMigrationSafetyAndHardening(unittest.TestCase):
                     assigned_doctor_ids_json = 'null',
                     registration_json = 'null',
                     bone_quality_metrics_json = 'null',
+                    evidence_intelligence_json = 'null',
                     viewer_preferences_json = '',
                     measurements_json = 'null',
                     implant_plan_json = 'null',
@@ -607,6 +608,7 @@ class TestMigrationSafetyAndHardening(unittest.TestCase):
         for opt_field in (
             loaded.registration,
             loaded.boneQualityMetrics,
+            loaded.evidenceIntelligence,
             loaded.viewerPreferences,
             loaded.measurements,
             loaded.implantPlan,
@@ -697,6 +699,7 @@ class TestFastAPILifespanAndRouters(unittest.TestCase):
             "backend/app/routers/models.py",
             "backend/app/routers/registration.py",
             "backend/app/routers/research.py",
+            "backend/app/routers/evidence.py",
         ]
         for rel in checked_paths:
             full = os.path.join(_REPO_ROOT, rel)

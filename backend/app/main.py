@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from .config import settings, validate_startup_configuration
-from .routers import health, cases, imaging, auth, models, research, registration
+from .routers import health, cases, imaging, auth, models, research, registration, evidence
 from .storage import close_storage, init_storage
 
 
@@ -45,6 +45,7 @@ app.include_router(imaging.router)
 app.include_router(models.router)
 app.include_router(research.router)
 app.include_router(registration.router)
+app.include_router(evidence.router)
 
 
 @app.get("/health")

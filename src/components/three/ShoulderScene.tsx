@@ -103,6 +103,7 @@ interface ShoulderSceneProps {
   glenoidVisible?: boolean;
   patientPosition?: [number, number, number] | null;
   patientPositionValid?: boolean;
+  highlightedStructure?: string | null;
 }
 
 export const ShoulderScene: React.FC<ShoulderSceneProps> = ({
@@ -156,6 +157,7 @@ export const ShoulderScene: React.FC<ShoulderSceneProps> = ({
   glenoidVisible: glenoidVisibleProp,
   patientPosition = null,
   patientPositionValid = false,
+  highlightedStructure = null,
 }) => {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -681,28 +683,55 @@ export const ShoulderScene: React.FC<ShoulderSceneProps> = ({
   }, [glenoidBuffer]);
 
   useEffect(() => {
-    if (scapulaMeshRef.current) {
-      const mat = scapulaMeshRef.current.material as THREE.MeshStandardMaterial;
-      mat.color.set(scapulaColor);
-      mat.transparent = scapulaOpacity < 1.0;
-      mat.opacity = scapulaOpacity;
+    const applyPatientHighlight = (
+      mesh: THREE.Mesh | null,
+      baseColor: string,
+      baseOpacity: number,
+      targetGroups: string[],
+    ) => {
+      if (!mesh) return;
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      if (!highlightedStructure) {
+        mat.color.set(baseColor);
+        mat.emissive.set('#000000');
+        mat.emissiveIntensity = 0;
+        mat.transparent = baseOpacity < 1.0;
+        mat.opacity = baseOpacity;
+      } else if (targetGroups.includes(highlightedStructure)) {
+        mat.color.set('#2dd4bf');
+        mat.emissive.set('#0d9488');
+        mat.emissiveIntensity = 0.35;
+        mat.transparent = baseOpacity < 1.0;
+        mat.opacity = baseOpacity;
+      } else {
+        mat.color.set(baseColor);
+        mat.emissive.set('#000000');
+        mat.emissiveIntensity = 0;
+        mat.transparent = true;
+        mat.opacity = Math.min(baseOpacity, 0.32);
+      }
       mat.needsUpdate = true;
+    };
+
+    const scapulaTargets = ['scapula', 'acromion', 'coracoid_process', 'scapular_spine'];
+    if (!glenoidMeshRef.current) {
+      scapulaTargets.push('glenoid', 'glenoid_rim');
     }
-    if (humerusMeshRef.current) {
-      const mat = humerusMeshRef.current.material as THREE.MeshStandardMaterial;
-      mat.color.set(humerusColor);
-      mat.transparent = humerusOpacity < 1.0;
-      mat.opacity = humerusOpacity;
-      mat.needsUpdate = true;
-    }
-    if (glenoidMeshRef.current) {
-      const mat = glenoidMeshRef.current.material as THREE.MeshStandardMaterial;
-      mat.color.set(glenoidColor);
-      mat.transparent = glenoidOpacity < 1.0;
-      mat.opacity = glenoidOpacity;
-      mat.needsUpdate = true;
-    }
-  }, [scapulaColor, scapulaOpacity, humerusColor, humerusOpacity, glenoidColor, glenoidOpacity]);
+    applyPatientHighlight(scapulaMeshRef.current, scapulaColor, scapulaOpacity, scapulaTargets);
+    applyPatientHighlight(humerusMeshRef.current, humerusColor, humerusOpacity, ['humerus', 'humeral_head']);
+    applyPatientHighlight(glenoidMeshRef.current, glenoidColor, glenoidOpacity, ['glenoid', 'glenoid_rim']);
+  }, [
+    scapulaColor,
+    scapulaOpacity,
+    humerusColor,
+    humerusOpacity,
+    glenoidColor,
+    glenoidOpacity,
+    highlightedStructure,
+    scapulaBuffer,
+    humerusBuffer,
+    glenoidBuffer,
+  ]);
 
   useEffect(() => {
     if (!implantBuffer || !sceneRef.current) return;
@@ -916,7 +945,7 @@ export const ShoulderScene: React.FC<ShoulderSceneProps> = ({
     if (axesHelperRef.current) axesHelperRef.current.visible = showAxes;
   }, [showGrid, showAxes]);
 
-  // Update Shading Modes
+  // Update Shading Modes & Procedural Structure Highlighting
   useEffect(() => {
     const customMaterial = customMeshRef.current?.material;
     if (customMaterial instanceof THREE.MeshStandardMaterial) {
@@ -928,59 +957,84 @@ export const ShoulderScene: React.FC<ShoulderSceneProps> = ({
           shadingMode === 'normal' ? '#a7f3d0' :
             shadingMode === 'xray' ? '#38bdf8' : '#e8dec9',
       );
+      customMaterial.emissive.set(highlightedStructure ? '#0d9488' : '#000000');
+      customMaterial.emissiveIntensity = highlightedStructure ? 0.22 : 0;
       customMaterial.roughness = shadingMode === 'normal' ? 0.4 : 0.65;
     }
     if (!modelRef.current) return;
-    const { scapula, humerus } = modelRef.current.materials;
+    const { partMeshes, materials } = modelRef.current;
 
-    if (shadingMode === 'bone_ivory') {
-      scapula.wireframe = false;
-      scapula.transparent = false;
-      scapula.opacity = 1.0;
-      scapula.color.set('#e8dec9');
-      scapula.roughness = 0.65;
-
-      humerus.wireframe = false;
-      humerus.transparent = false;
-      humerus.opacity = 1.0;
-      humerus.color.set('#dfd4be');
-      humerus.roughness = 0.62;
-    } else if (shadingMode === 'wireframe') {
-      scapula.wireframe = true;
-      scapula.color.set('#06b6d4');
-      scapula.transparent = false;
-      scapula.opacity = 1.0;
-
-      humerus.wireframe = true;
-      humerus.color.set('#38bdf8');
-      humerus.transparent = false;
-      humerus.opacity = 1.0;
-    } else if (shadingMode === 'xray') {
-      scapula.wireframe = false;
-      scapula.transparent = true;
-      scapula.opacity = 0.35;
-      scapula.color.set('#38bdf8');
-      scapula.roughness = 0.1;
-
-      humerus.wireframe = false;
-      humerus.transparent = true;
-      humerus.opacity = 0.35;
-      humerus.color.set('#818cf8');
-      humerus.roughness = 0.1;
-    } else if (shadingMode === 'normal') {
-      scapula.wireframe = false;
-      scapula.transparent = false;
-      scapula.opacity = 1.0;
-      scapula.color.set('#a7f3d0');
-      scapula.roughness = 0.4;
-
-      humerus.wireframe = false;
-      humerus.transparent = false;
-      humerus.opacity = 1.0;
-      humerus.color.set('#fde68a');
-      humerus.roughness = 0.4;
+    const highlightedPartKeys = new Set<string>();
+    if (highlightedStructure === 'scapula') {
+      highlightedPartKeys.add('glenoid');
+      highlightedPartKeys.add('blade');
+      highlightedPartKeys.add('acromion');
+      highlightedPartKeys.add('coracoid');
+    } else if (highlightedStructure === 'glenoid' || highlightedStructure === 'glenoid_rim') {
+      highlightedPartKeys.add('glenoid');
+    } else if (highlightedStructure === 'acromion' || highlightedStructure === 'scapular_spine') {
+      highlightedPartKeys.add('acromion');
+    } else if (highlightedStructure === 'coracoid_process') {
+      highlightedPartKeys.add('coracoid');
+    } else if (highlightedStructure === 'humerus') {
+      highlightedPartKeys.add('humeralHead');
+      highlightedPartKeys.add('tuberosity');
+      highlightedPartKeys.add('shaft');
+    } else if (highlightedStructure === 'humeral_head') {
+      highlightedPartKeys.add('humeralHead');
     }
-  }, [shadingMode, loadedCustomName]);
+
+    const applyPartStyle = (
+      partKey: string,
+      mesh: THREE.Mesh,
+      group: 'scapula' | 'humerus',
+    ) => {
+      const mat = mesh.material as THREE.MeshStandardMaterial;
+      const isFocused = highlightedStructure !== null && highlightedPartKeys.has(partKey);
+      const isDimmed = highlightedStructure !== null && !highlightedPartKeys.has(partKey);
+
+      if (shadingMode === 'bone_ivory') {
+        mat.wireframe = false;
+        mat.color.set(isFocused ? '#2dd4bf' : group === 'scapula' ? '#e8dec9' : '#dfd4be');
+        mat.roughness = group === 'scapula' ? 0.65 : 0.62;
+        mat.transparent = isDimmed;
+        mat.opacity = isDimmed ? 0.28 : 1.0;
+      } else if (shadingMode === 'wireframe') {
+        mat.wireframe = true;
+        mat.color.set(isFocused ? '#2dd4bf' : group === 'scapula' ? '#06b6d4' : '#38bdf8');
+        mat.transparent = isDimmed;
+        mat.opacity = isDimmed ? 0.35 : 1.0;
+      } else if (shadingMode === 'xray') {
+        mat.wireframe = false;
+        mat.transparent = true;
+        mat.opacity = isFocused ? 0.8 : isDimmed ? 0.15 : 0.35;
+        mat.color.set(isFocused ? '#2dd4bf' : group === 'scapula' ? '#38bdf8' : '#818cf8');
+        mat.roughness = 0.1;
+      } else if (shadingMode === 'normal') {
+        mat.wireframe = false;
+        mat.transparent = isDimmed;
+        mat.opacity = isDimmed ? 0.28 : 1.0;
+        mat.color.set(isFocused ? '#2dd4bf' : group === 'scapula' ? '#a7f3d0' : '#fde68a');
+        mat.roughness = 0.4;
+      }
+      mat.emissive.set(isFocused ? '#0f766e' : '#000000');
+      mat.emissiveIntensity = isFocused ? 0.4 : 0;
+      mat.needsUpdate = true;
+    };
+
+    applyPartStyle('glenoid', partMeshes.glenoid, 'scapula');
+    applyPartStyle('blade', partMeshes.blade, 'scapula');
+    applyPartStyle('acromion', partMeshes.acromion, 'scapula');
+    applyPartStyle('coracoid', partMeshes.coracoid, 'scapula');
+    applyPartStyle('humeralHead', partMeshes.humeralHead, 'humerus');
+    applyPartStyle('tuberosity', partMeshes.tuberosity, 'humerus');
+    applyPartStyle('shaft', partMeshes.shaft, 'humerus');
+
+    materials.cartilage.opacity =
+      highlightedStructure && !['glenoid', 'glenoid_rim', 'scapula'].includes(highlightedStructure)
+        ? 0.2
+        : 0.85;
+  }, [shadingMode, loadedCustomName, highlightedStructure]);
 
   // Handle Camera Presets
   const applyCameraPreset = (preset: CameraPreset) => {
@@ -1169,6 +1223,13 @@ export const ShoulderScene: React.FC<ShoulderSceneProps> = ({
             {loadedCustomName ? `Custom STL: ${loadedCustomName}` : 'Synthetic Reconstruction (DEMO)'}
           </span>
         </div>
+
+        {highlightedStructure && (
+          <div className="bg-teal-900/90 dark:bg-cyan-950/90 border border-teal-500/60 dark:border-cyan-500/60 px-3 py-1 rounded-md text-[11px] font-mono text-teal-50 dark:text-cyan-200 shadow-sm pointer-events-auto inline-flex items-center gap-1.5 w-fit">
+            <span>Evidence Focus:</span>
+            <span className="font-semibold capitalize">{highlightedStructure.replace(/_/g, ' ')}</span>
+          </div>
+        )}
 
         {/* Hovered Landmark Info Callout */}
         {hoveredLandmark && (

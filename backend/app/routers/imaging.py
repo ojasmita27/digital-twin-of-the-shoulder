@@ -30,6 +30,7 @@ from ..services.dicom_service import (
     separate_shoulder_bones,
     derive_glenoid_region,
 )
+from ..services.evidence_engine import mark_evidence_stale_on_mutation
 from ..config import settings
 
 router = APIRouter(prefix="/api", tags=["imaging"])
@@ -330,6 +331,7 @@ async def upload_case_dicom(
         {
             "imaging": imaging_record,
             "status": "imaging_imported",
+            "evidenceIntelligence": mark_evidence_stale_on_mutation(case, "CT DICOM series uploaded/replaced"),
         },
     )
 
@@ -475,7 +477,14 @@ async def segment_case_ct(
         "processingError": None,
         "limitations": "Prototype threshold and watershed/connected-component segmentation; requires user inspection and correction before clinical use.",
     }
-    get_case_store().update_case(case_id, {"segmentationJob": job, "status": "segmentation_completed"})
+    get_case_store().update_case(
+        case_id,
+        {
+            "segmentationJob": job,
+            "status": "segmentation_completed",
+            "evidenceIntelligence": mark_evidence_stale_on_mutation(case, "CT bone segmentation updated"),
+        },
+    )
     return job
 
 
@@ -665,7 +674,14 @@ async def correct_case_segmentation(
             "manualCorrections": [*(job.get("manualCorrections") or []), correction.model_dump()],
             "reconstructionStatus": "outdated",
         })
-        get_case_store().update_case(case_id, {"segmentationJob": job, "status": "segmentation_completed"})
+        get_case_store().update_case(
+            case_id,
+            {
+                "segmentationJob": job,
+                "status": "segmentation_completed",
+                "evidenceIntelligence": mark_evidence_stale_on_mutation(case, "Segmentation mask manually corrected"),
+            },
+        )
         return job
     except (DicomValidationError, OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"Segmentation correction failed: {exc}") from exc
@@ -765,6 +781,7 @@ async def reconstruct_case_ct(
             "meshIds": [m["id"] for m in generated_meshes],
             "qualityAssessment": primary_mesh["qualityChecks"],
         },
+        "evidenceIntelligence": mark_evidence_stale_on_mutation(case, "3D surface mesh reconstructed from segmentation"),
     })
     return {"status": "completed", "mesh": primary_mesh, "meshes": generated_meshes}
 
@@ -881,9 +898,11 @@ async def detect_case_landmarks(
 
         detection = detect_shoulder_landmarks(scapula_mask, humerus_mask, analysis)
         patient_meshes = [m for m in (case.meshes or []) if not m.get("isDemoMesh")]
+        latest_by_structure: Dict[str, Dict[str, Any]] = {}
+        for mesh in patient_meshes:
+            latest_by_structure[str(mesh.get("structure") or "combined")] = mesh
         latest_mesh = patient_meshes[-1] if patient_meshes else None
-        model_id = latest_mesh["id"] if latest_mesh else "ct-segmentation"
-        model_version = int(latest_mesh.get("version", 1)) if latest_mesh else int(case.segmentationJob.get("version", 1))
+        seg_ver = int(case.segmentationJob.get("version", 1))
 
         existing_manual = [
             lm for lm in (case.landmarks or [])
@@ -892,6 +911,15 @@ async def detect_case_landmarks(
         now = datetime.now(timezone.utc).isoformat()
         new_landmarks = []
         for item in detection["landmarks"]:
+            struct_key = str(item.get("structure") or "combined")
+            matched_mesh = (
+                latest_by_structure.get(struct_key)
+                or latest_by_structure.get("scapula" if struct_key == "glenoid" else struct_key)
+                or latest_by_structure.get("combined")
+                or latest_mesh
+            )
+            model_id = matched_mesh["id"] if matched_mesh else "ct-segmentation"
+            model_version = int(matched_mesh.get("version", 1)) if matched_mesh else seg_ver
             new_landmarks.append({
                 "id": str(uuid.uuid4()),
                 "name": item["name"],
@@ -906,7 +934,13 @@ async def detect_case_landmarks(
             })
 
         combined_landmarks = existing_manual + new_landmarks
-        get_case_store().update_case(case_id, {"landmarks": combined_landmarks})
+        get_case_store().update_case(
+            case_id,
+            {
+                "landmarks": combined_landmarks,
+                "evidenceIntelligence": mark_evidence_stale_on_mutation(case, "Automated anatomical landmarks detected"),
+            },
+        )
         return {
             **detection,
             "landmarks": combined_landmarks,
@@ -1042,6 +1076,10 @@ def restore_case_version(
             "landmarks": target.get("landmarks") or [],
             "implantPlan": target.get("implantPlan") or None,
             "measurements": restored_measurements,
+            "evidenceIntelligence": mark_evidence_stale_on_mutation(
+                case,
+                f"Case restored to digital twin version v{version_number}",
+            ),
         },
     )
     return {

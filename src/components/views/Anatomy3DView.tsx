@@ -5,6 +5,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import { ResearchCase, AnatomicalLandmark, SavedMeasurement, MeshArtifact, ViewerPreferences } from '../../types/case';
+import { AnatomicalStructureKey } from '../../types/evidence';
 import { ShoulderScene } from '../three/ShoulderScene';
 import { LoadedMeshResult } from '../three/STLLoaderUtil';
 import { apiClient } from '../../services/apiClient';
@@ -26,6 +27,9 @@ interface Anatomy3DViewProps {
   onUpdateCaseLandmarks?: (landmarks: AnatomicalLandmark[]) => void;
   patientPosition?: [number, number, number] | null;
   patientPositionValid?: boolean;
+  highlightedStructure?: AnatomicalStructureKey | null;
+  onClearHighlight?: () => void;
+  onNavigateToEvidence?: () => void;
 }
 
 export const Anatomy3DView: React.FC<Anatomy3DViewProps> = ({
@@ -33,6 +37,9 @@ export const Anatomy3DView: React.FC<Anatomy3DViewProps> = ({
   onUpdateCaseLandmarks,
   patientPosition = null,
   patientPositionValid = false,
+  highlightedStructure = null,
+  onClearHighlight,
+  onNavigateToEvidence,
 }) => {
   const [selectedLandmark, setSelectedLandmark] = useState<AnatomicalLandmark | null>(null);
   const [customMeshInfo, setCustomMeshInfo] = useState<LoadedMeshResult | null>(null);
@@ -80,9 +87,27 @@ export const Anatomy3DView: React.FC<Anatomy3DViewProps> = ({
   const humerusMesh = [...patientMeshes].reverse().find((mesh) => mesh.structure === 'humerus');
   const glenoidMesh = [...patientMeshes].reverse().find((mesh) => mesh.structure === 'glenoid');
   const hasSeparatePatientBones = Boolean(scapulaMesh && humerusMesh);
-  const landmarks = (activeCase?.landmarks || []).filter((landmark) => (
-    !savedModel || (landmark.modelId === savedModel.id && landmark.modelVersion === (savedModel.version || 1))
-  ));
+  const latestMeshByStructure = new Map<string, MeshArtifact>();
+  for (const m of patientMeshes) {
+    latestMeshByStructure.set(m.structure || 'combined', m);
+  }
+  const latestActiveById = new Map<string, MeshArtifact>();
+  for (const m of latestMeshByStructure.values()) {
+    if (m.id) latestActiveById.set(m.id, m);
+  }
+  const latestOverallMesh = patientMeshes[patientMeshes.length - 1];
+  const isInspectingHistoricalVersion = Boolean(
+    savedModel && latestOverallMesh && viewerPreferences.selectedModelId && savedModel.id !== latestOverallMesh.id && !latestActiveById.has(savedModel.id),
+  );
+  const landmarks = (activeCase?.landmarks || []).filter((landmark) => {
+    if (!savedModel) return true;
+    if (!landmark.modelId) return true;
+    if (isInspectingHistoricalVersion) {
+      return landmark.modelId === savedModel.id && (landmark.modelVersion || 1) === (savedModel.version || 1);
+    }
+    const activeMesh = latestActiveById.get(landmark.modelId);
+    return Boolean(activeMesh && (landmark.modelVersion || 1) === (activeMesh.version || 1));
+  });
   const isProceduralTemplate = !customMeshInfo && (!activeCase?.meshes || activeCase.meshes.length === 0);
   const staleLandmarkCount = (activeCase?.landmarks || []).length - landmarks.length;
 
@@ -130,7 +155,8 @@ export const Anatomy3DView: React.FC<Anatomy3DViewProps> = ({
   const updateLandmark = async (landmarkId: string, updates: Partial<AnatomicalLandmark>) => {
     if (!activeCase || !savedModel) return;
     const landmark = landmarks.find((item) => item.id === landmarkId);
-    if (!landmark || landmark.modelId !== savedModel.id || landmark.modelVersion !== (savedModel.version || 1)) {
+    const matchedMesh = landmark?.modelId ? latestActiveById.get(landmark.modelId) || (landmark.modelId === savedModel.id ? savedModel : undefined) : savedModel;
+    if (!landmark || (landmark.modelId && (!matchedMesh || (landmark.modelVersion || 1) !== (matchedMesh.version || 1)))) {
       setMeshError('This landmark is stale and cannot be edited on the current model.');
       return;
     }
@@ -268,6 +294,39 @@ export const Anatomy3DView: React.FC<Anatomy3DViewProps> = ({
           </div>
         )}
       </div>
+
+      {highlightedStructure && (
+        <div className="mb-3 px-3.5 py-2 rounded-lg bg-teal-50 dark:bg-cyan-950/30 border border-teal-200 dark:border-cyan-800/60 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-teal-900 dark:text-cyan-200">
+            <span className="font-mono font-semibold uppercase text-[10px] px-1.5 py-0.5 rounded bg-teal-600 text-white">
+              Evidence Focus
+            </span>
+            <span>
+              Highlighting <strong className="capitalize">{highlightedStructure.replace(/_/g, ' ')}</strong> from Evidence Intelligence.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onNavigateToEvidence && (
+              <button
+                type="button"
+                onClick={onNavigateToEvidence}
+                className="text-[11px] font-medium text-teal-700 dark:text-cyan-300 hover:underline cursor-pointer"
+              >
+                Back to Evidence Intelligence
+              </button>
+            )}
+            {onClearHighlight && (
+              <button
+                type="button"
+                onClick={onClearHighlight}
+                className="text-[11px] px-2 py-0.5 rounded border border-teal-300 dark:border-cyan-700 text-teal-800 dark:text-cyan-200 hover:bg-teal-100 dark:hover:bg-cyan-900/40 cursor-pointer"
+              >
+                Clear Focus
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main Split Console: Left Anatomy & Landmark Inspector + Center/Right 3D Viewport */}
       <div className="flex-1 grid grid-cols-1 lg:grid-cols-4 gap-4 overflow-hidden">
@@ -923,6 +982,7 @@ export const Anatomy3DView: React.FC<Anatomy3DViewProps> = ({
             glenoidVisible={viewerPreferences.glenoidVisible}
             patientPosition={patientPosition}
             patientPositionValid={patientPositionValid && savedModel?.coordinateSystem === 'DICOM patient LPS'}
+            highlightedStructure={highlightedStructure}
             customModelName={savedModel?.filename || 'restored-model.stl'}
             unitScale={savedModel?.unit || 'unknown'}
             scapulaVisible={viewerPreferences.scapulaVisible}

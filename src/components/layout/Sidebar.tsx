@@ -20,6 +20,7 @@ import {
   ChevronDown,
   Layers,
   ShieldCheck,
+  FileSearch,
 } from 'lucide-react';
 
 export type NavRoute =
@@ -28,6 +29,7 @@ export type NavRoute =
   | 'imaging'
   | 'segmentation'
   | 'anatomy3d'
+  | 'evidence'
   | 'measurements'
   | 'planning'
   | 'reports'
@@ -48,13 +50,14 @@ interface NavItemConfig {
   icon: React.ComponentType<{ className?: string }>;
 }
 
-// Exactly matching reference 8 Clinical Workspaces
+// Clinical Workspaces
 const PRIMARY_NAV_ITEMS: NavItemConfig[] = [
   { route: 'overview', label: 'Overview', icon: LayoutDashboard },
   { route: 'cases', label: 'Research Cases', icon: FolderKanban },
   { route: 'imaging', label: 'CT Imaging', icon: Scan },
   { route: 'segmentation', label: 'Segmentation', icon: Layers },
   { route: 'anatomy3d', label: '3D Reconstruction', icon: Box },
+  { route: 'evidence', label: 'Evidence Intelligence', icon: FileSearch },
   { route: 'measurements', label: 'Measurements', icon: Ruler },
   { route: 'planning', label: 'Implant Planning', icon: Wrench },
   { route: 'reports', label: 'Reports', icon: FileCheck },

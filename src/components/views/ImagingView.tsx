@@ -5,6 +5,7 @@
 
 import React, { useState } from 'react';
 import { ResearchCase, CTSliceMetadata } from '../../types/case';
+import { AnatomicalStructureKey } from '../../types/evidence';
 import { CTViewer } from '../imaging/CTViewer';
 import { apiClient } from '../../services/apiClient';
 import { DicomUploadResponse } from '../../types/api';
@@ -29,6 +30,10 @@ interface ImagingViewProps {
   onUpdateImaging?: (metadata: CTSliceMetadata) => void;
   onNavigateToAnatomy?: () => void;
   onPatientPositionChange?: (position: [number, number, number] | null) => void;
+  targetSliceIndex?: number | null;
+  highlightedStructure?: AnatomicalStructureKey | null;
+  onClearFocus?: () => void;
+  onNavigateToEvidence?: () => void;
 }
 
 export const ImagingView: React.FC<ImagingViewProps> = ({
@@ -36,6 +41,10 @@ export const ImagingView: React.FC<ImagingViewProps> = ({
   onUpdateImaging,
   onNavigateToAnatomy,
   onPatientPositionChange,
+  targetSliceIndex = null,
+  highlightedStructure = null,
+  onClearFocus,
+  onNavigateToEvidence,
 }) => {
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -223,6 +232,43 @@ export const ImagingView: React.FC<ImagingViewProps> = ({
         </div>
       )}
 
+      {(highlightedStructure || targetSliceIndex) && (
+        <div className="p-3.5 rounded-lg bg-teal-50 dark:bg-cyan-950/30 border border-teal-200 dark:border-cyan-800/60 text-xs flex flex-wrap items-center justify-between gap-2">
+          <div className="text-teal-900 dark:text-cyan-200">
+            <span className="font-mono font-semibold uppercase text-[10px] px-1.5 py-0.5 rounded bg-teal-600 text-white mr-2">
+              Evidence CT Hint
+            </span>
+            <span>
+              Viewing estimated region for{' '}
+              <strong className="capitalize">
+                {(highlightedStructure || 'structure').replace(/_/g, ' ')}
+              </strong>
+              {targetSliceIndex ? ` (Axial slice ~${targetSliceIndex})` : ''}.
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onNavigateToEvidence && (
+              <button
+                type="button"
+                onClick={onNavigateToEvidence}
+                className="text-[11px] font-medium text-teal-700 dark:text-cyan-300 hover:underline cursor-pointer"
+              >
+                Back to Evidence Intelligence
+              </button>
+            )}
+            {onClearFocus && (
+              <button
+                type="button"
+                onClick={onClearFocus}
+                className="text-[11px] px-2 py-0.5 rounded border border-teal-300 dark:border-cyan-700 text-teal-800 dark:text-cyan-200 hover:bg-teal-100 dark:hover:bg-cyan-900/40 cursor-pointer"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* SECTION B & C: Main Workspace Grid (Left Series Info + Right CT Viewer) */}
       <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
         {/* SECTION C: Series Information Panel (Left Col) */}
@@ -344,6 +390,8 @@ export const ImagingView: React.FC<ImagingViewProps> = ({
           <CTViewer
             metadata={imaging}
             caseId={activeCase?.id}
+            targetSliceIndex={targetSliceIndex}
+            highlightedStructure={highlightedStructure}
             onNavigateToAnatomy={onNavigateToAnatomy}
             onPatientPositionChange={onPatientPositionChange}
           />

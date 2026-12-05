@@ -42,7 +42,7 @@ from ..services.auth_service import hash_password, verify_password, generate_ses
 logger = logging.getLogger(__name__)
 
 
-LATEST_SQLITE_SCHEMA_VERSION = 4
+LATEST_SQLITE_SCHEMA_VERSION = 6
 
 _DB_LOCKS_GUARD = threading.Lock()
 _DB_THREAD_LOCKS: Dict[str, threading.RLock] = {}
@@ -271,6 +271,7 @@ class SqliteCaseStore:
             "invitations",
             "audit_logs",
             "digital_twin_versions",
+            "evidence_audit_events",
         }
         expected_cases_columns: List[Tuple[str, str]] = [
             ("is_demo", "INTEGER NOT NULL DEFAULT 0"),
@@ -289,6 +290,7 @@ class SqliteCaseStore:
             ("implant_reference_points_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("registration_json", "TEXT"),
             ("bone_quality_metrics_json", "TEXT"),
+            ("evidence_intelligence_json", "TEXT"),
             ("reports_json", "TEXT NOT NULL DEFAULT '[]'"),
             ("viewer_preferences_json", "TEXT"),
             ("created_by_user_id", "TEXT"),
@@ -341,6 +343,11 @@ class SqliteCaseStore:
             if not missing_schema:
                 cols = {row["name"] for row in cur.execute("PRAGMA table_info(password_resets)").fetchall()}
                 if any(col_name not in cols for col_name, _ in expected_reset_cols):
+                    missing_schema = True
+            if not missing_schema:
+                ev_cols = {row["name"] for row in cur.execute("PRAGMA table_info(evidence_audit_events)").fetchall()}
+                ev_fks = cur.execute("PRAGMA foreign_key_list(evidence_audit_events)").fetchall()
+                if "case_deleted" not in ev_cols or "retention_policy" not in ev_cols or len(ev_fks) > 0:
                     missing_schema = True
 
             needs_migration = (current_version < LATEST_SQLITE_SCHEMA_VERSION) or missing_schema
@@ -591,7 +598,95 @@ class SqliteCaseStore:
                 ),
             )
 
-        # Defensive column verification in case a pre-existing v4 DB lacks newly audited columns
+        if effective_version < 5:
+            self._ensure_missing_columns(cursor, "cases", [("evidence_intelligence_json", "TEXT")])
+            cursor.execute(
+                """
+                CREATE TABLE IF NOT EXISTS evidence_audit_events (
+                    id TEXT PRIMARY KEY,
+                    case_id TEXT NOT NULL,
+                    structure_key TEXT NOT NULL,
+                    previous_status TEXT,
+                    new_status TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    reviewer_id TEXT,
+                    reviewer_email TEXT,
+                    notes TEXT,
+                    details_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY(case_id) REFERENCES cases(id) ON DELETE CASCADE
+                )
+                """
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_evidence_audit_case ON evidence_audit_events(case_id, created_at DESC)"
+            )
+            cursor.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (
+                    5,
+                    "Add evidence_intelligence_json and evidence_audit_events for Module 1",
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+        if effective_version < 6:
+            ev_cols = {
+                row["name"]
+                for row in cursor.execute("PRAGMA table_info(evidence_audit_events)").fetchall()
+            }
+            ev_fks = cursor.execute("PRAGMA foreign_key_list(evidence_audit_events)").fetchall()
+            if "case_deleted" not in ev_cols or "retention_policy" not in ev_cols or len(ev_fks) > 0:
+                case_deleted_expr = "COALESCE(case_deleted, 0)" if "case_deleted" in ev_cols else "0"
+                retention_expr = "COALESCE(retention_policy, 'retained_no_phi')" if "retention_policy" in ev_cols else "'retained_no_phi'"
+                cursor.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS evidence_audit_events_v6 (
+                        id TEXT PRIMARY KEY,
+                        case_id TEXT NOT NULL,
+                        structure_key TEXT NOT NULL,
+                        previous_status TEXT,
+                        new_status TEXT NOT NULL,
+                        action TEXT NOT NULL,
+                        reviewer_id TEXT,
+                        reviewer_email TEXT,
+                        notes TEXT,
+                        details_json TEXT NOT NULL DEFAULT '{}',
+                        case_deleted INTEGER NOT NULL DEFAULT 0,
+                        retention_policy TEXT NOT NULL DEFAULT 'retained_no_phi',
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                cursor.execute(
+                    f"""
+                    INSERT INTO evidence_audit_events_v6 (
+                        id, case_id, structure_key, previous_status, new_status,
+                        action, reviewer_id, reviewer_email, notes, details_json,
+                        case_deleted, retention_policy, created_at
+                    )
+                    SELECT
+                        id, case_id, structure_key, previous_status, new_status,
+                        action, reviewer_id, reviewer_email, notes, details_json,
+                        {case_deleted_expr}, {retention_expr}, created_at
+                    FROM evidence_audit_events
+                    """
+                )
+                cursor.execute("DROP TABLE evidence_audit_events")
+                cursor.execute("ALTER TABLE evidence_audit_events_v6 RENAME TO evidence_audit_events")
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_evidence_audit_case ON evidence_audit_events(case_id, created_at DESC)"
+                )
+            cursor.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, description, applied_at) VALUES (?, ?, ?)",
+                (
+                    6,
+                    "Retain non-PHI evidence_audit_events across case deletion with case_deleted tombstone",
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+        # Defensive column verification in case a pre-existing DB lacks newly audited columns
         _, expected_cases_cols, expected_user_cols, expected_reset_cols = self._expected_schema_spec()
         self._ensure_missing_columns(cursor, "cases", expected_cases_cols)
         self._ensure_missing_columns(cursor, "users", expected_user_cols)
@@ -1338,6 +1433,7 @@ class SqliteCaseStore:
         planning_measurements = _parse_json_list(_row_val(row, "planning_measurements_json"))
         registration = _parse_json_optional(_row_val(row, "registration_json"), None)
         bone_quality_metrics = _parse_json_optional(_row_val(row, "bone_quality_metrics_json"), None)
+        evidence_intelligence = _parse_json_optional(_row_val(row, "evidence_intelligence_json"), None)
         reports = _parse_json_list(_row_val(row, "reports_json"))
         viewer_preferences = _parse_json_optional(_row_val(row, "viewer_preferences_json"), None)
 
@@ -1367,6 +1463,7 @@ class SqliteCaseStore:
             planningMeasurements=planning_measurements,
             registration=registration,
             boneQualityMetrics=bone_quality_metrics,
+            evidenceIntelligence=evidence_intelligence,
             reports=reports,
             viewerPreferences=viewer_preferences,
             createdByUserId=created_by_user_id,
@@ -1467,7 +1564,7 @@ class SqliteCaseStore:
                     landmarks_json, measurements_json, planning_measurements_json,
                     implant_plan_json, planning_versions_json, implant_assets_json,
                     implant_reference_points_json, registration_json, bone_quality_metrics_json,
-                    reports_json, viewer_preferences_json,
+                    evidence_intelligence_json, reports_json, viewer_preferences_json,
                     created_by_user_id, assigned_doctor_ids_json, is_archived
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?,
@@ -1476,7 +1573,7 @@ class SqliteCaseStore:
                     '[]', NULL, '[]',
                     NULL, '[]', '[]',
                     '[]', NULL, NULL,
-                    '[]', NULL,
+                    NULL, '[]', NULL,
                     ?, '[]', 0
                 )
                 """,
@@ -1550,6 +1647,9 @@ class SqliteCaseStore:
         bone_quality_metrics = updates.get("boneQualityMetrics", getattr(existing, "boneQualityMetrics", None))
         bone_quality_metrics_json = _dump_json_value(bone_quality_metrics, None)
 
+        evidence_intelligence = updates.get("evidenceIntelligence", getattr(existing, "evidenceIntelligence", None))
+        evidence_intelligence_json = _dump_json_value(evidence_intelligence, None)
+
         reports = updates.get("reports", getattr(existing, "reports", []))
         reports_json = _dump_json_value(reports, "[]")
 
@@ -1591,6 +1691,7 @@ class SqliteCaseStore:
                     planning_measurements_json = ?,
                     registration_json = ?,
                     bone_quality_metrics_json = ?,
+                    evidence_intelligence_json = ?,
                     reports_json = ?,
                     viewer_preferences_json = ?,
                     assigned_doctor_ids_json = ?,
@@ -1616,6 +1717,7 @@ class SqliteCaseStore:
                     planning_measurements_json,
                     registration_json,
                     bone_quality_metrics_json,
+                    evidence_intelligence_json,
                     reports_json,
                     viewer_preferences_json,
                     assigned_doctor_ids_json,
@@ -1644,8 +1746,40 @@ class SqliteCaseStore:
             return cursor.rowcount > 0
 
     def delete_case(self, case_id: str) -> bool:
+        now_iso = datetime.now(timezone.utc).isoformat()
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            exists_row = cursor.execute("SELECT 1 FROM cases WHERE id = ?", (case_id,)).fetchone()
+            if not exists_row:
+                return False
+            cursor.execute(
+                "UPDATE evidence_audit_events SET case_deleted = 1 WHERE case_id = ?",
+                (case_id,),
+            )
+            cursor.execute(
+                """
+                INSERT INTO evidence_audit_events (
+                    id, case_id, structure_key, previous_status, new_status,
+                    action, reviewer_id, reviewer_email, notes, details_json,
+                    case_deleted, retention_policy, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"evi-{uuid.uuid4().hex[:10]}",
+                    case_id,
+                    "all",
+                    None,
+                    "CASE_DELETED",
+                    "CASE_DELETED",
+                    None,
+                    None,
+                    "Case record deleted; non-PHI evidence verification audit trail retained.",
+                    json.dumps({"retentionPolicy": "retained_no_phi"}),
+                    1,
+                    "retained_no_phi",
+                    now_iso,
+                ),
+            )
             cursor.execute("DELETE FROM cases WHERE id = ?", (case_id,))
             conn.commit()
             return cursor.rowcount > 0
@@ -1654,6 +1788,7 @@ class SqliteCaseStore:
         """Remove all cases from the table (primarily for test fixtures)."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            cursor.execute("DELETE FROM evidence_audit_events")
             cursor.execute("DELETE FROM digital_twin_versions")
             cursor.execute("DELETE FROM cases")
             conn.commit()
@@ -1741,6 +1876,102 @@ class SqliteCaseStore:
             "modelRefs": _parse_json_list(row["model_refs_json"]),
             "changeDescription": row["change_description"],
         }
+
+    # ================= Evidence Intelligence Audit =================
+
+    def record_evidence_audit(
+        self,
+        case_id: str,
+        structure_key: str,
+        new_status: str,
+        action: str,
+        previous_status: Optional[str] = None,
+        reviewer_id: Optional[str] = None,
+        reviewer_email: Optional[str] = None,
+        notes: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        event_id = f"evi-{uuid.uuid4().hex[:10]}"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        details_dict = details or {}
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO evidence_audit_events (
+                    id, case_id, structure_key, previous_status, new_status,
+                    action, reviewer_id, reviewer_email, notes, details_json,
+                    case_deleted, retention_policy, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    case_id,
+                    structure_key,
+                    previous_status,
+                    new_status,
+                    action,
+                    reviewer_id,
+                    reviewer_email,
+                    notes,
+                    json.dumps(details_dict),
+                    0,
+                    "retained_no_phi",
+                    now_iso,
+                ),
+            )
+            conn.commit()
+        return {
+            "id": event_id,
+            "caseId": case_id,
+            "structureKey": structure_key,
+            "previousStatus": previous_status,
+            "newStatus": new_status,
+            "action": action,
+            "reviewerId": reviewer_id,
+            "reviewerEmail": reviewer_email,
+            "notes": notes,
+            "details": details_dict,
+            "caseDeleted": False,
+            "retentionPolicy": "retained_no_phi",
+            "createdAt": now_iso,
+        }
+
+    @staticmethod
+    def _row_to_evidence_audit(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "caseId": row["case_id"],
+            "structureKey": row["structure_key"],
+            "previousStatus": row["previous_status"],
+            "newStatus": row["new_status"],
+            "action": row["action"],
+            "reviewerId": row["reviewer_id"],
+            "reviewerEmail": row["reviewer_email"],
+            "notes": row["notes"],
+            "details": _parse_json_optional(row["details_json"], {}),
+            "caseDeleted": bool(_row_val(row, "case_deleted", 0)),
+            "retentionPolicy": _row_val(row, "retention_policy", "retained_no_phi") or "retained_no_phi",
+            "createdAt": row["created_at"],
+        }
+
+    def list_evidence_audit(self, case_id: str, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM evidence_audit_events WHERE case_id = ? ORDER BY created_at DESC LIMIT ?",
+                (case_id, limit),
+            )
+            return [self._row_to_evidence_audit(row) for row in cursor.fetchall()]
+
+    def list_retained_evidence_audit(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT * FROM evidence_audit_events ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            )
+            return [self._row_to_evidence_audit(row) for row in cursor.fetchall()]
 
 
 # Lifecycle management is handled via backend.app.storage.init_storage() / get_case_store()

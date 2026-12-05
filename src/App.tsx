@@ -11,6 +11,7 @@ import { SystemNotificationsDrawer, SystemNotification } from './components/layo
 import { caseStorage, DEMO_CASE } from './services/caseStorage';
 import { apiClient } from './services/apiClient';
 import { ResearchCase } from './types/case';
+import { AnatomicalStructureKey } from './types/evidence';
 import { useAuth } from './context/AuthContext';
 
 // Views
@@ -19,6 +20,7 @@ import { CasesView } from './components/views/CasesView';
 import { Anatomy3DView } from './components/views/Anatomy3DView';
 import { ImagingView } from './components/views/ImagingView';
 import { SegmentationView } from './components/views/SegmentationView';
+import { EvidenceIntelligenceView } from './components/views/EvidenceIntelligenceView';
 import { MeasurementsView } from './components/views/MeasurementsView';
 import { ImplantPlanningView } from './components/views/ImplantPlanningView';
 import { ReportsView } from './components/views/ReportsView';
@@ -32,6 +34,8 @@ export default function App() {
   const [cases, setCases] = useState<ResearchCase[]>(caseStorage.getAllCases());
   const [activeCase, setActiveCase] = useState<ResearchCase | null>(caseStorage.getActiveCase());
   const [patientPosition, setPatientPosition] = useState<[number, number, number] | null>(null);
+  const [highlightedStructure, setHighlightedStructure] = useState<AnatomicalStructureKey | null>(null);
+  const [targetCtSlice, setTargetCtSlice] = useState<number | null>(null);
 
   const [isLoadingCases, setIsLoadingCases] = useState(false);
   const [backendError, setBackendError] = useState<string | null>(null);
@@ -115,22 +119,33 @@ export default function App() {
     return unsubscribe;
   }, [isAuthenticated]);
 
+  const refreshCaseFromBackend = async (caseId: string) => {
+    if (!caseId || caseId === DEMO_CASE.id) return;
+    const res = await apiClient.getCaseById(caseId);
+    if (res.data) {
+      caseStorage.addOrUpdateCase(res.data);
+      setActiveCase(res.data);
+    }
+  };
+
   const handleSelectCase = async (caseId: string) => {
+    setHighlightedStructure(null);
+    setTargetCtSlice(null);
+    setPatientPosition(null);
     caseStorage.setActiveCaseId(caseId);
     setActiveCase(caseStorage.getActiveCase());
     addNotification('info', 'Case Switched', `Active case changed to ${caseId}`, 'Case Registry');
 
     // If real backend case, fetch fresh details from GET /api/cases/{case_id}
     if (caseId !== DEMO_CASE.id) {
-      const res = await apiClient.getCaseById(caseId);
-      if (res.data) {
-        caseStorage.addOrUpdateCase(res.data);
-        setActiveCase(res.data);
-      }
+      await refreshCaseFromBackend(caseId);
     }
   };
 
   const handleCaseCreated = (newCase: ResearchCase) => {
+    setHighlightedStructure(null);
+    setTargetCtSlice(null);
+    setPatientPosition(null);
     caseStorage.addOrUpdateCase(newCase);
     setActiveCase(newCase);
     addNotification(
@@ -143,6 +158,9 @@ export default function App() {
   };
 
   const handleDeleteCase = async (caseId: string) => {
+    setHighlightedStructure(null);
+    setTargetCtSlice(null);
+    setPatientPosition(null);
     if (caseId === DEMO_CASE.id) {
       caseStorage.deleteCase(caseId);
       addNotification('warning', 'Demo Case Removed', 'Synthetic baseline removed from view.', 'Storage');
@@ -275,12 +293,20 @@ export default function App() {
               activeCase={activeCase}
               onPatientPositionChange={setPatientPosition}
               onNavigateToAnatomy={() => setCurrentRoute('anatomy3d')}
+              targetSliceIndex={targetCtSlice}
+              highlightedStructure={highlightedStructure}
+              onClearFocus={() => {
+                setTargetCtSlice(null);
+                setHighlightedStructure(null);
+              }}
+              onNavigateToEvidence={() => setCurrentRoute('evidence')}
               onUpdateImaging={(meta) => {
                 if (activeCase) {
                   caseStorage.updateCase(activeCase.id, {
                     imaging: meta,
                     status: 'imaging_imported',
                   });
+                  void refreshCaseFromBackend(activeCase.id);
                   addNotification('success', 'CT Series Ingested', `${meta.sliceCount} slices mapped.`, 'DICOM Parser');
                 }
               }}
@@ -290,12 +316,20 @@ export default function App() {
           {currentRoute === 'segmentation' && (
             <SegmentationView
               activeCase={activeCase}
+              highlightedStructure={highlightedStructure}
+              targetSliceIndex={targetCtSlice}
+              onClearFocus={() => {
+                setHighlightedStructure(null);
+                setTargetCtSlice(null);
+              }}
+              onNavigateToEvidence={() => setCurrentRoute('evidence')}
               onUpdateJob={(job) => {
                 if (activeCase) {
                   caseStorage.updateCase(activeCase.id, {
                     segmentationJob: job,
                     status: 'segmentation_completed',
                   });
+                  void refreshCaseFromBackend(activeCase.id);
                 }
               }}
               onNavigateToAnatomy={() => setCurrentRoute('anatomy3d')}
@@ -307,16 +341,43 @@ export default function App() {
               activeCase={activeCase}
               patientPosition={patientPosition}
               patientPositionValid={Boolean(patientPosition)}
+              highlightedStructure={highlightedStructure}
+              onClearHighlight={() => setHighlightedStructure(null)}
+              onNavigateToEvidence={() => setCurrentRoute('evidence')}
               onUpdateCaseLandmarks={(landmarks) => {
                 if (activeCase) {
                   caseStorage.updateCase(activeCase.id, { landmarks });
+                  void refreshCaseFromBackend(activeCase.id);
                 }
               }}
             />
           )}
 
+          {currentRoute === 'evidence' && (
+            <EvidenceIntelligenceView
+              activeCase={activeCase}
+              selectedStructure={highlightedStructure}
+              onSelectStructure={setHighlightedStructure}
+              onNavigateToWorkspace={(route, opts) => {
+                if (opts?.structure) setHighlightedStructure(opts.structure);
+                if (opts?.targetSlice !== undefined) setTargetCtSlice(opts.targetSlice);
+                setCurrentRoute(route);
+              }}
+              onCaseEvidenceUpdated={(caseId) => {
+                handleSelectCase(caseId);
+              }}
+            />
+          )}
+
           {currentRoute === 'measurements' && (
-            <MeasurementsView activeCase={activeCase} />
+            <MeasurementsView
+              activeCase={activeCase}
+              onNavigateToEvidence={() => setCurrentRoute('evidence')}
+              onInspectStructure={(structureKey) => {
+                setHighlightedStructure(structureKey);
+                setCurrentRoute('evidence');
+              }}
+            />
           )}
 
           {currentRoute === 'planning' && (

@@ -303,6 +303,9 @@ class _FakePgCursor:
         return tuple(1 if isinstance(p, bool) and p else (0 if isinstance(p, bool) else p) for p in params)
 
     def execute(self, sql: str, params=None):
+        if "ALTER TABLE " in sql and "DROP CONSTRAINT" in sql:
+            self.rowcount = 0
+            return
         translated = self._translate_sql(sql)
         # Handle idempotent ALTER TABLE ADD COLUMN in SQLite when PG uses ADD COLUMN IF NOT EXISTS
         if "ALTER TABLE " in sql and "ADD COLUMN IF NOT EXISTS" in sql:
@@ -576,6 +579,7 @@ class TestPhase2PersistenceAndMigration(unittest.TestCase):
             "viewer_preferences_json",
             "registration_json",
             "bone_quality_metrics_json",
+            "evidence_intelligence_json",
         ]:
             self.assertIn(expected_col, mcols)
         max_ver = mconn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
@@ -712,18 +716,47 @@ class TestPhase2PersistenceAndMigration(unittest.TestCase):
             )
             reg = {"id": "reg-pg", "rmseMm": 0.25, "status": "valid"}
             bq = {"calibrated": False, "scapula": {"meanHu": 310.0}}
-            pg_store.update_case(created.id, {"registration": reg, "boneQualityMetrics": bq})
+            ev = {"overallReadiness": "PARTIAL_EVIDENCE_REVIEW_REQUIRED", "structureOverrides": {}}
+            pg_store.update_case(created.id, {"registration": reg, "boneQualityMetrics": bq, "evidenceIntelligence": ev})
             pg_store.update_case(created.id, {"name": "PG New Case Updated"})
 
             reloaded = pg_store.get_case(created.id)
             self.assertEqual(reloaded.name, "PG New Case Updated")
             self.assertEqual(reloaded.registration, reg)
             self.assertEqual(reloaded.boneQualityMetrics, bq)
+            self.assertEqual(reloaded.evidenceIntelligence, ev)
+
+            audit_ev = pg_store.record_evidence_audit(
+                case_id=created.id,
+                structure_key="glenoid",
+                new_status="VERIFIED",
+                action="verify",
+                previous_status="ASSESSABLE",
+                reviewer_id="usr-pg-doc",
+                reviewer_email="pg@hospital.org",
+                notes="PG audit test",
+            )
+            self.assertEqual(audit_ev["structureKey"], "glenoid")
+            listed_audit = pg_store.list_evidence_audit(created.id)
+            self.assertEqual(len(listed_audit), 1)
+            self.assertFalse(listed_audit[0]["caseDeleted"])
+            self.assertEqual(listed_audit[0]["retentionPolicy"], "retained_no_phi")
 
             self.assertTrue(pg_store.archive_case(created.id))
             self.assertNotIn(created.id, [c.id for c in pg_store.list_cases(include_archived=False)])
             self.assertTrue(pg_store.unarchive_case(created.id))
             self.assertIn(created.id, [c.id for c in pg_store.list_cases(include_archived=False)])
+
+            # Deleting case must retain immutable non-PHI audit events and append a CASE_DELETED tombstone
+            self.assertTrue(pg_store.delete_case(created.id))
+            retained_for_case = pg_store.list_evidence_audit(created.id)
+            self.assertEqual(len(retained_for_case), 2)
+            self.assertTrue(all(ev["caseDeleted"] for ev in retained_for_case))
+            self.assertEqual(retained_for_case[0]["action"], "CASE_DELETED")
+            self.assertEqual(retained_for_case[0]["retentionPolicy"], "retained_no_phi")
+            self.assertNotIn("PG New Case", json.dumps(retained_for_case[0]["details"]))
+            all_retained = pg_store.list_retained_evidence_audit(limit=50)
+            self.assertTrue(any(ev["caseId"] == created.id and ev["action"] == "CASE_DELETED" for ev in all_retained))
         finally:
             if orig_psycopg is None:
                 sys.modules.pop("psycopg", None)

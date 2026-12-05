@@ -12,6 +12,11 @@ import {
 } from '../types/api';
 import { AnatomicalLandmark, ImplantAsset, ImplantReferencePoint, ImplantSpatialAnalysis, MeshArtifact, PlanningMeasurement, PlanningVersion, ResearchCase, SavedMeasurement } from '../types/case';
 import {
+  EvidenceAuditEntry,
+  EvidenceIntelligenceReport,
+  StructureVerificationRequest,
+} from '../types/evidence';
+import {
   UserProfile,
   AuditLogRecord,
   InvitationCreateRequest,
@@ -877,6 +882,55 @@ export class ApiClient {
       method: 'GET',
     });
   }
+
+  // --- Module 1: Patient-Specific Anatomy-Aware Evidence Intelligence ---
+  public async getCaseEvidence(caseId: string): Promise<ApiCallResult<EvidenceIntelligenceReport>> {
+    return this.request<EvidenceIntelligenceReport>(
+      `/api/cases/${encodeURIComponent(caseId)}/evidence`,
+      { method: 'GET' },
+    );
+  }
+
+  public async evaluateCaseEvidence(
+    caseId: string,
+    triggerReason: string = 'manual_refresh',
+  ): Promise<ApiCallResult<EvidenceIntelligenceReport>> {
+    return this.request<EvidenceIntelligenceReport>(
+      `/api/cases/${encodeURIComponent(caseId)}/evidence/evaluate`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ triggerReason }),
+      },
+    );
+  }
+
+  public async verifyEvidenceStructure(
+    caseId: string,
+    structureKey: string,
+    payload: StructureVerificationRequest,
+  ): Promise<ApiCallResult<EvidenceIntelligenceReport>> {
+    return this.request<EvidenceIntelligenceReport>(
+      `/api/cases/${encodeURIComponent(caseId)}/evidence/structures/${encodeURIComponent(structureKey)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  public async getEvidenceAudit(caseId: string): Promise<ApiCallResult<EvidenceAuditEntry[]>> {
+    return this.request<EvidenceAuditEntry[]>(
+      `/api/cases/${encodeURIComponent(caseId)}/evidence/audit`,
+      { method: 'GET' },
+    );
+  }
+
+  public async getRetainedEvidenceAudit(limit: number = 100): Promise<ApiCallResult<EvidenceAuditEntry[]>> {
+    return this.request<EvidenceAuditEntry[]>(
+      `/api/evidence/audit?limit=${encodeURIComponent(String(limit))}`,
+      { method: 'GET' },
+    );
+  }
 }
 
 // Global Singleton Export
@@ -989,6 +1043,39 @@ export const API_CONTRACTS: ApiContractDefinition[] = [
     summary: 'Research Analytics',
     description: 'Aggregates authorized database records for cases, imaging, segmentation, models, measurements, and planning versions.',
     responseSchema: `{ "caseCount": 0, "availableImagingStudies": 0, "measurementRecordCount": 0 }`,
+    status: 'implemented_client_ready',
+  },
+  {
+    method: 'GET',
+    endpoint: '/api/cases/{case_id}/evidence',
+    summary: 'Evaluate Anatomy-Aware Evidence Intelligence',
+    description: 'Deterministically evaluates CT coverage, segmentation, landmarks, quality, and measurement dependencies across 8 shoulder structures.',
+    responseSchema: `{ "caseId": "...", "overallReadiness": "...", "structures": [...], "measurementDependencies": [...] }`,
+    status: 'implemented_client_ready',
+  },
+  {
+    method: 'POST',
+    endpoint: '/api/cases/{case_id}/evidence/evaluate',
+    summary: 'Persist & Refresh Evidence Evaluation',
+    description: 'Re-evaluates evidence intelligence, persists summary metadata, and records an evaluation audit entry.',
+    responseSchema: `{ "caseId": "...", "overallReadiness": "...", "evaluatedAt": "..." }`,
+    status: 'implemented_client_ready',
+  },
+  {
+    method: 'PATCH',
+    endpoint: '/api/cases/{case_id}/evidence/structures/{structure_key}',
+    summary: 'Verify or Flag Structure Evidence',
+    description: 'Applies fail-closed clinician review actions (verify, flag_manual_review, reject, mark_not_captured, reset_auto) with audit logging.',
+    requestBodySchema: `{ "action": "verify", "notes": "Confirmed on axial/coronal CT" }`,
+    responseSchema: `{ "caseId": "...", "structures": [...] }`,
+    status: 'implemented_client_ready',
+  },
+  {
+    method: 'GET',
+    endpoint: '/api/cases/{case_id}/evidence/audit',
+    summary: 'Get Evidence Verification Audit Trail',
+    description: 'Lists immutable verification and evaluation audit events for a specific research case.',
+    responseSchema: `[ { "id": "evi-...", "structureKey": "glenoid", "action": "verify", "newStatus": "VERIFIED" } ]`,
     status: 'implemented_client_ready',
   },
 ];
